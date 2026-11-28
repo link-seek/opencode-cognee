@@ -62,6 +62,50 @@ export function safeDatasetName(identity: string, prefix: string): string {
 }
 
 import { createHash } from "node:crypto"
+import { readFileSync } from "node:fs"
+import { basename } from "node:path"
+
+/** Env var carrying the instance identity (one memory owner per deployment). */
+export const INSTANCE_IDENTITY_ENV = "COGNEE_INSTANCE_ID"
+
+/**
+ * Marker appended to captured episodes so recall can skip the current session.
+ * Kept as an HTML comment: harmless in prompts, greppable in stored text.
+ */
+export function sessionMarker(sessionID: string): string {
+  const safe = sessionID.replace(/[^A-Za-z0-9_-]/g, "").slice(0, 64)
+  return `<!-- mem-session:${safe} -->`
+}
+
+/** True when a hit was distilled from `sessionID` (already present in context). */
+export function isOwnSessionHit(text: string, sessionID: string): boolean {
+  return text.includes(sessionMarker(sessionID))
+}
+
+/**
+ * Best-effort project name for node-set tagging. A git worktree keeps a `.git`
+ * file pointing at `<repo>/.git/worktrees/<name>`; use the repo directory name
+ * (stable across sessions) instead of the throwaway worktree name.
+ */
+export function projectFromDirectory(
+  directory: string | undefined,
+  readFile: (path: string, encoding: "utf8") => string = readFileSync,
+): string | undefined {
+  if (!directory) return undefined
+  const dir = directory.replace(/\/+$/, "")
+  let raw = ""
+  try {
+    raw = String(readFile(`${dir}/.git`, "utf8"))
+  } catch {
+    // `.git` is a directory in a normal checkout: fall through to basename.
+  }
+  const pointer = /^gitdir:\s*(.+)$/m.exec(raw)
+  if (pointer) {
+    const idx = pointer[1].trim().indexOf("/.git/")
+    if (idx > 0) return basename(pointer[1].trim().slice(0, idx))
+  }
+  return basename(dir) || undefined
+}
 
 export function hash(text: string): string {
   return createHash("sha256").update(text).digest("hex").slice(0, 16)
