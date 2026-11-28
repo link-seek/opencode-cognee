@@ -2,8 +2,11 @@
  * OpenCode v2 -> Cognee long-term memory plugin (REST transport).
  *
  * Design notes (see the RFC in issue #2 and README.md):
- * - Identity comes from the session instruction entry `auth.user_id` (set by the SSO
- *   gateway), never from model/prompt input. No identity -> no recall, no capture.
+ * - Identity is the deployment instance (`COGNEE_INSTANCE_ID`, falling back to
+ *   `COGNEE_DEFAULT_USER`): one memory owner per pod. The per-session instruction
+ *   entry `auth.user_id` is only consulted when `COGNEE_MULTI_TENANT=1` is set
+ *   explicitly (shared-instance mode). Never read from model/prompt input.
+ * - No identity -> no recall, no capture (fail closed, loud at startup).
  * - Every identity logs in to Cognee as its own user and writes to `u_<identity>`.
  *   Dataset isolation is enforced by Cognee EBAC, not by this plugin.
  * - Recall is retrieval-only (CHUNKS), no LLM call. Capture runs on session idle and
@@ -17,10 +20,13 @@ import {
   DEFAULT_IDENTITY_KEY,
   buildTranscript,
   hash,
+  isOwnSessionHit,
   parseUsers,
+  projectFromDirectory,
   renderMemory,
   safeDatasetName,
   scrub,
+  sessionMarker,
   truncate,
   type RecallHit,
   type SessionMessage,
@@ -57,10 +63,13 @@ Rules:
 export {
   buildTranscript,
   hash,
+  isOwnSessionHit,
   parseUsers,
+  projectFromDirectory,
   renderMemory,
   safeDatasetName,
   scrub,
+  sessionMarker,
   truncate,
   type RecallHit,
   type SessionMessage,
@@ -73,6 +82,10 @@ export interface Cfg {
   staticToken: string
   brokerUrl: string
   brokerToken: string
+  /** Instance-level identity: one memory owner per deployment. */
+  instanceIdentity: string
+  /** Shared-instance mode: fall back to the per-session `auth.user_id` entry. */
+  multiTenant: boolean
   defaultUser: string
   allowDefaultIdentity: boolean
   identityKey: string
@@ -90,6 +103,11 @@ export interface Cfg {
 }
 
 export { DEFAULT_DATASET_PREFIX, DEFAULT_IDENTITY_KEY } from "./lib.ts"
+
+/** Recall filters. `excludeSession` drops hits distilled from that session. */
+export interface RecallOptions {
+  excludeSession?: string
+}
 
 function envFlag(value: string | undefined, dflt: boolean) {
   if (value === undefined || value === "") return dflt
@@ -115,6 +133,10 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Cfg {
     staticToken: env.COGNEE_TOKEN ?? "",
     brokerUrl: (env.COGNEE_BROKER_URL ?? "").replace(/\/+$/, ""),
     brokerToken: env.COGNEE_BROKER_TOKEN ?? "",
+    // Instance identity wins. COGNEE_DEFAULT_USER is kept as the legacy spelling so
+    // existing single-user pods become instance-scoped without an env change.
+    instanceIdentity: (env.COGNEE_INSTANCE_ID ?? env.COGNEE_DEFAULT_USER ?? "").trim(),
+    multiTenant: envFlag(env.COGNEE_MULTI_TENANT, false),
     defaultUser: env.COGNEE_DEFAULT_USER ?? "",
     allowDefaultIdentity: envFlag(env.COGNEE_ALLOW_DEFAULT_IDENTITY, Boolean(env.COGNEE_DEFAULT_USER)),
     identityKey: env.COGNEE_IDENTITY_KEY ?? DEFAULT_IDENTITY_KEY,
@@ -413,7 +435,7 @@ export class CogneeClient {
     })
   }
 
-  async recall(query: string, topK: number): Promise<RecallHit[]> {
+  async recall(query: string, topK: number, opts: RecallOptions = {}): Promise<RecallHit[]> {
     return this.withFreshDataset(async (datasetId) => {
       const res = await this.request(
         "/api/v1/recall",
@@ -443,7 +465,11 @@ export class CogneeClient {
           source: typeof item.source === "string" ? item.source : undefined,
         })
       }
-      return out
+      // A session already has its own transcript in context. Recall is for
+      // cross-session knowledge, so drop hits distilled from the current session.
+      return opts.excludeSession
+        ? out.filter((hit) => !isOwnSessionHit(hit.text, opts.excludeSession as string))
+        : out
     })
   }
 }
@@ -466,6 +492,12 @@ const plugin: PluginNS.Plugin = {
   id: "cognee",
   async setup(ctx) {
     const cfg = loadConfig()
+    if (!cfg.instanceIdentity && !cfg.multiTenant) {
+      warn(
+        "memory disabled: no COGNEE_INSTANCE_ID (instance owner) and COGNEE_MULTI_TENANT is off; " +
+          "set one of them — there is no implicit default identity",
+      )
+    }
     if (cfg.brokerUrl && Object.keys(cfg.users).length > 0) {
       // Defense in depth: in broker mode the pods must hold only the broker token.
       // Plaintext Cognee passwords in pod env defeat the isolation model.
@@ -489,10 +521,16 @@ const plugin: PluginNS.Plugin = {
     }
 
     /**
-     * Resolve the identity bound to this session. `auth.user_id` is set by the trusted
-     * gateway through `session.instructions.entry`; model/prompt text is never used.
+     * Resolve the identity for this session.
+     *
+     * Order: instance identity (one owner per deployment) -> explicit multi-tenant
+     * mode (`COGNEE_MULTI_TENANT=1`, reads the trusted `auth.user_id` entry).
+     * There is no "default identity fallback": an instance either declares who it
+     * belongs to or memory stays off, loudly.
      */
     const resolveIdentity = async (sessionID: string): Promise<string | null> => {
+      if (cfg.instanceIdentity) return cfg.instanceIdentity
+      if (!cfg.multiTenant) return null
       const cached = identityCache.get(sessionID)
       if (cached && Date.now() - cached.at < 5_000) return cached.value
       let value: string | null = null
@@ -501,23 +539,16 @@ const plugin: PluginNS.Plugin = {
         const entry = entries.find((e) => e.key === cfg.identityKey)
         if (entry) {
           value = typeof entry.value === "string" && entry.value.trim() ? entry.value.trim() : null
-        } else if (cfg.allowDefaultIdentity) {
-          value = cfg.defaultUser || null
         }
       } catch (error) {
-        // Fail closed: a lookup error must never bind the session to the shared
-        // default identity (that would mix tenants' recall/capture). The default
-        // applies only when the lookup succeeded and found no entry.
+        // Fail closed on lookup errors: never bind a session to a guessed identity.
         log(cfg, `identity lookup failed for ${sessionID}: ${String(error)}`)
         value = null
       }
-      if (value && cfg.brokerUrl) {
-        // No local credential check: the broker is the authority and rejects
-        // unknown identities at token time (fail-closed there too).
-      } else if (value && cfg.staticToken && value !== cfg.defaultUser) {
+      if (value && cfg.staticToken && value !== cfg.defaultUser) {
         warn(`static token mode cannot serve identity ${value}; memory disabled for this session`)
         value = null
-      } else if (value && !cfg.staticToken && !cfg.users[value]) {
+      } else if (value && !cfg.staticToken && !cfg.brokerUrl && !cfg.users[value]) {
         warn(`identity ${value} has no Cognee credentials; memory disabled for this session`)
         value = null
       }
@@ -525,7 +556,11 @@ const plugin: PluginNS.Plugin = {
       return value
     }
 
-    const currentNodeSets = () => ["episode", `date:${new Date().toISOString().slice(0, 10)}`]
+    const currentNodeSets = (sessionID: string, project?: string) => {
+      const tags = ["episode", `date:${new Date().toISOString().slice(0, 10)}`, `session:${sessionID}`]
+      if (project) tags.push(`project:${project}`)
+      return tags
+    }
 
     /**
      * Inject recalled memory into both channels. Dual injection is deliberate:
@@ -560,9 +595,11 @@ const plugin: PluginNS.Plugin = {
           if (previous?.hash === transcriptHash) return
 
           let summary = ""
+          let project: string | undefined
           try {
-            const info = await ctx.session.get({ sessionID })
-            let model = info.model
+            const info = (await ctx.session.get({ sessionID })) as { model?: unknown; directory?: string }
+            project = projectFromDirectory(info.directory)
+            let model = info.model as { providerID: string; id: string } | undefined
             if (!model) {
               const dflt = await ctx.model.default()
               if (dflt.data) model = { providerID: dflt.data.providerID, id: dflt.data.id }
@@ -589,9 +626,10 @@ const plugin: PluginNS.Plugin = {
             return
           }
           const cleaned = scrub(truncate(summary, 1_500))
-          await clientFor(identity).remember(cleaned, currentNodeSets())
+          // The marker lets recall skip this session's own episode later on.
+          await clientFor(identity).remember(`${cleaned}\n\n${sessionMarker(sessionID)}`, currentNodeSets(sessionID, project))
           lastCapture.set(sessionID, { hash: transcriptHash, at: Date.now() })
-          log(cfg, `captured episode for ${identity} (${cleaned.length} chars)`)
+          log(cfg, `captured episode for ${identity} (${cleaned.length} chars, project=${project ?? "-"})`)
         } catch (error) {
           warn(`capture failed for ${identity}: ${String(error)}`)
           captureFailAt.set(sessionID, Date.now())
@@ -623,7 +661,9 @@ const plugin: PluginNS.Plugin = {
         if (!first && !cfg.recallEveryTurn && !INTENT_RE.test(query)) return
 
         try {
-          const hits = await clientFor(identity).recall(truncate(query, 2_000), cfg.recallTopK)
+          const hits = await clientFor(identity).recall(truncate(query, 2_000), cfg.recallTopK, {
+            excludeSession: event.sessionID,
+          })
           const text = hits.length > 0 ? renderMemory(hits, cfg.maxInjectChars) : ""
           recallCache.set(event.sessionID, { sig: signature, text, identity })
           if (!text) return
@@ -653,7 +693,9 @@ const plugin: PluginNS.Plugin = {
           if (!query) return { content: "query is required" }
           const identity = await resolveIdentity(context.sessionID)
           if (!identity) return { content: "No memory identity is bound to this session." }
-          const hits = await clientFor(identity).recall(truncate(query, 2_000), cfg.recallTopK)
+          const hits = await clientFor(identity).recall(truncate(query, 2_000), cfg.recallTopK, {
+            excludeSession: context.sessionID,
+          })
           if (hits.length === 0) return { content: "No matching memories." }
           return { content: renderMemory(hits, cfg.maxInjectChars) }
         },
@@ -673,7 +715,15 @@ const plugin: PluginNS.Plugin = {
           if (!text) return { content: "text is required" }
           const identity = await resolveIdentity(context.sessionID)
           if (!identity) return { content: "No memory identity is bound to this session." }
-          await clientFor(identity).remember(scrub(truncate(text, 1_500)), currentNodeSets())
+          // Explicit writes are instance-level (no session marker): the user wants
+          // this fact available to every future session, including this one.
+          const info = (await ctx.session.get({ sessionID: context.sessionID }).catch(() => undefined)) as
+            | { directory?: string }
+            | undefined
+          const project = projectFromDirectory(info?.directory)
+          const tags = ["manual", `date:${new Date().toISOString().slice(0, 10)}`]
+          if (project) tags.push(`project:${project}`)
+          await clientFor(identity).remember(scrub(truncate(text, 1_500)), tags)
           return { content: "Stored." }
         },
       })
@@ -681,7 +731,8 @@ const plugin: PluginNS.Plugin = {
 
     log(
       cfg,
-      `ready: base=${cfg.baseUrl} users=${Object.keys(cfg.users).join(",") || "(none)"} capture=${cfg.capture} recall=${cfg.recall}`,
+      `ready: base=${cfg.baseUrl} identity=${cfg.instanceIdentity || (cfg.multiTenant ? "(per-session)" : "(none)")} ` +
+        `capture=${cfg.capture} recall=${cfg.recall}`,
     )
   },
 }

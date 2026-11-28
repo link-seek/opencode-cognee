@@ -2,9 +2,13 @@ import { test } from "node:test"
 import assert from "node:assert/strict"
 import { createServer } from "node:http"
 import { randomUUID } from "node:crypto"
+import { mkdtempSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 
 const mod = await import("../.opencode/plugins/cognee/index.ts")
 const { scrub, truncate, safeDatasetName, parseUsers, hash, buildTranscript, renderMemory, CogneeClient, loadConfig } = mod
+const { projectFromDirectory, sessionMarker, isOwnSessionHit } = mod
 
 function json(res, status, body) {
   res.writeHead(status, { "content-type": "application/json" })
@@ -67,9 +71,10 @@ function startFakeCognee() {
       const text = body.toString()
       const datasetId = /name="datasetId"\r\n\r\n([^\r]+)/.exec(text)?.[1]
       const raw = /name="raw_data"\r\n\r\n([\s\S]*?)\r\n--/.exec(text)?.[1]
+      const tags = [...text.matchAll(/name="node_set"\r\n\r\n([^\r]+)/g)].map((m) => m[1])
       const ds = datasets.get(datasetId)
       if (!ds || ds.owner !== who) return json(res, 403, { detail: "PermissionDeniedError" })
-      memories.push({ owner: who, datasetId, text: raw ?? "" })
+      memories.push({ owner: who, datasetId, text: raw ?? "", tags })
       return json(res, 200, { status: "running" })
     }
 
@@ -147,6 +152,8 @@ test("parseUsers drops malformed entries", () => {
 test("config defaults stay conservative", () => {
   const cfg = loadConfig({})
   assert.equal(cfg.defaultUser, "")
+  assert.equal(cfg.instanceIdentity, "")
+  assert.equal(cfg.multiTenant, false)
   assert.equal(cfg.allowDefaultIdentity, false)
   assert.equal(cfg.recallEveryTurn, false)
   assert.equal(cfg.capture, true)
@@ -250,7 +257,7 @@ test("Cognee client: broker token provider", async () => {
 })
 
 /** Minimal plugin host that records hooks and tools. */
-function fakeHost({ identity, users, model = { providerID: "p", id: "m" } } = {}) {
+function fakeHost({ identity, users, model = { providerID: "p", id: "m" }, directory } = {}) {
   const hooks = {}
   const tools = []
   const requests = []
@@ -272,7 +279,7 @@ function fakeHost({ identity, users, model = { providerID: "p", id: "m" } } = {}
           { type: "user", text: "we decided to deploy on k3s with Flux" },
           { type: "assistant", content: [{ type: "text", text: "understood" }] },
         ],
-        get: async () => ({ model }),
+        get: async () => ({ model, directory }),
       },
       model: { default: async () => ({ data: model }) },
       experimental: {
@@ -289,20 +296,27 @@ function fakeHost({ identity, users, model = { providerID: "p", id: "m" } } = {}
   return host
 }
 
-async function loadPluginWithHost(host, port) {
+async function loadPluginWithHost(host, port, extra = {}) {
   // setup() reads env once; point it at the fake server for this call only.
   const prev = { ...process.env }
+  // Inherited broker env would hijack these unit tests (they use COGNEE_USERS);
+  // clear it before applying the per-test overrides.
+  delete process.env.COGNEE_BROKER_URL
+  delete process.env.COGNEE_BROKER_TOKEN
   Object.assign(process.env, {
     COGNEE_BASE_URL: `http://127.0.0.1:${port}`,
     COGNEE_USERS: JSON.stringify({
       xieyucheng: { email: "xieyucheng@link-seek.dev", password: "pw" },
       yingxin: { email: "yingxin@link-seek.dev", password: "pw" },
     }),
+    COGNEE_INSTANCE_ID: "",
+    COGNEE_MULTI_TENANT: "0",
     COGNEE_DEFAULT_USER: "",
     COGNEE_ALLOW_DEFAULT_IDENTITY: "0",
     COGNEE_DEBUG: "0",
     COGNEE_IDLE_DEBOUNCE_MS: "1",
     COGNEE_MIN_TRANSCRIPT_CHARS: "10",
+    ...extra,
   })
   try {
     await mod.default.setup(host.ctx)
@@ -333,7 +347,7 @@ test("plugin: injected identity -> recall uses that identity and injects memory"
   fake.seeds.set("xieyucheng", "xie prefers dark mode and k3s with Flux")
   const host = fakeHost({ identity: "xieyucheng" })
   try {
-    await loadPluginWithHost(host, fake.port)
+    await loadPluginWithHost(host, fake.port, { COGNEE_MULTI_TENANT: "1" })
     const event = { sessionID: "s2", system: [], messages: [{ role: "user", content: "what did we decide about k3s?" }] }
     await host.hooks.context(event)
     assert.equal(event.system.length, 1)
@@ -352,7 +366,7 @@ test("plugin: idle capture writes only to the bound identity's dataset", async (
   const fake = await startFakeCognee()
   const host = fakeHost({ identity: "yingxin" })
   try {
-    await loadPluginWithHost(host, fake.port)
+    await loadPluginWithHost(host, fake.port, { COGNEE_MULTI_TENANT: "1" })
     await host.hooks["experimental.idle"]({ sessionID: "s3", background: [] })
     assert.equal(fake.memories.length, 1)
     assert.equal(fake.memories[0].owner, "yingxin")
@@ -367,7 +381,7 @@ test("plugin: unknown identity fails closed (no fallback, no network)", async ()
   const host = fakeHost({ identity: "mallory" })
   const before = fake.calls.length
   try {
-    await loadPluginWithHost(host, fake.port)
+    await loadPluginWithHost(host, fake.port, { COGNEE_MULTI_TENANT: "1" })
     const event = { sessionID: "s4", system: [], messages: [{ role: "user", content: "hello" }] }
     await host.hooks.context(event)
     await host.hooks["experimental.idle"]({ sessionID: "s4", background: [] })
@@ -483,7 +497,7 @@ test("recall cache: rebound session never sees the previous identity's text", as
   const host = fakeHost({})
   host.ctx.session.instructions.entry.list = async () => [{ key: "auth.user_id", value: current }]
   try {
-    await loadPluginWithHost(host, fake.port)
+    await loadPluginWithHost(host, fake.port, { COGNEE_MULTI_TENANT: "1" })
     const query = "还记得 k3s 吗"
     const e1 = { sessionID: "rebound", system: [], messages: [{ role: "user", content: query }] }
     await host.hooks.context(e1)
@@ -503,12 +517,88 @@ test("capture: concurrent idle hooks store a single episode", async () => {
   const fake = await startFakeCognee()
   const host = fakeHost({ identity: "yingxin" })
   try {
-    await loadPluginWithHost(host, fake.port)
+    await loadPluginWithHost(host, fake.port, { COGNEE_MULTI_TENANT: "1" })
     await Promise.all([
       host.hooks["experimental.idle"]({ sessionID: "race", background: [] }),
       host.hooks["experimental.idle"]({ sessionID: "race", background: [] }),
     ])
     assert.equal(fake.memories.length, 1)
+  } finally {
+    fake.server.close()
+  }
+})
+
+test("config: instance identity wins and the legacy default user maps to it", () => {
+  assert.equal(loadConfig({ COGNEE_INSTANCE_ID: "alice" }).instanceIdentity, "alice")
+  assert.equal(loadConfig({ COGNEE_DEFAULT_USER: "bob" }).instanceIdentity, "bob")
+  assert.equal(loadConfig({ COGNEE_INSTANCE_ID: "alice", COGNEE_DEFAULT_USER: "bob" }).instanceIdentity, "alice")
+  assert.equal(loadConfig({ COGNEE_MULTI_TENANT: "1" }).multiTenant, true)
+  assert.equal(loadConfig({}).multiTenant, false)
+})
+
+test("projectFromDirectory resolves the repo behind a worktree pointer", () => {
+  const dir = mkdtempSync(join(tmpdir(), "cognee-proj-"))
+  writeFileSync(join(dir, ".git"), "gitdir: /srv/demo-repo/.git/worktrees/tidy-canyon\n")
+  assert.equal(projectFromDirectory(dir), "demo-repo")
+  assert.equal(projectFromDirectory("/srv/plain-repo"), "plain-repo")
+  assert.equal(projectFromDirectory(undefined), undefined)
+})
+
+test("session marker detects the originating session only", () => {
+  const marked = `episode body\n\n${sessionMarker("ses_abc")}`
+  assert.equal(isOwnSessionHit(marked, "ses_abc"), true)
+  assert.equal(isOwnSessionHit(marked, "ses_other"), false)
+})
+
+test("plugin: instance identity works without any session entry", async () => {
+  const fake = await startFakeCognee()
+  fake.seeds.set("xieyucheng", "instance-level memory works")
+  const host = fakeHost({}) // no auth.user_id entry at all
+  try {
+    await loadPluginWithHost(host, fake.port, { COGNEE_INSTANCE_ID: "xieyucheng" })
+    const event = { sessionID: "inst1", system: [], messages: [{ role: "user", content: "hello" }] }
+    await host.hooks.context(event)
+    assert.equal(event.system.length, 1)
+    assert.match(event.system[0].text, /instance-level memory works/)
+    assert.ok(fake.calls.some((c) => c.path === "/api/v1/recall" && c.who === "xieyucheng"))
+  } finally {
+    fake.server.close()
+  }
+})
+
+test("plugin: capture tags the episode with session + project and marks it", async () => {
+  const fake = await startFakeCognee()
+  const dir = mkdtempSync(join(tmpdir(), "cognee-cap-"))
+  writeFileSync(join(dir, ".git"), "gitdir: /srv/demo-repo/.git/worktrees/wt\n")
+  const host = fakeHost({ directory: dir })
+  try {
+    await loadPluginWithHost(host, fake.port, { COGNEE_INSTANCE_ID: "xieyucheng" })
+    await host.hooks["experimental.idle"]({ sessionID: "cap1", background: [] })
+    assert.equal(fake.memories.length, 1)
+    const m = fake.memories[0]
+    assert.equal(m.owner, "xieyucheng")
+    assert.ok(m.tags.includes("session:cap1"), JSON.stringify(m.tags))
+    assert.ok(m.tags.includes("project:demo-repo"), JSON.stringify(m.tags))
+    assert.ok(m.text.includes("mem-session:cap1"), m.text)
+  } finally {
+    fake.server.close()
+  }
+})
+
+test("plugin: recall skips the current session's own episode", async () => {
+  const fake = await startFakeCognee()
+  const cfg = cfgFor(fake.port)
+  const client = new CogneeClient(cfg, "xieyucheng")
+  await client.remember(`own session only\n\n${sessionMarker("own")}`, ["episode"])
+  await client.remember("foreign session usable fact", ["episode"])
+  const host = fakeHost({})
+  try {
+    await loadPluginWithHost(host, fake.port, { COGNEE_INSTANCE_ID: "xieyucheng" })
+    const event = { sessionID: "own", system: [], messages: [{ role: "user", content: "hello" }] }
+    await host.hooks.context(event)
+    const injected = JSON.stringify(event)
+    assert.ok(injected.includes("foreign session usable fact"), injected)
+    assert.ok(!injected.includes("own session only"), injected)
   } finally {
     fake.server.close()
   }

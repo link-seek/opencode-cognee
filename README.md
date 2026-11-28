@@ -12,10 +12,13 @@ isolation through Cognee's EBAC (not application-side filtering).
 | `experimental.idle` | Distills the session into one episode with a transient model call, scrubs secrets, and writes it to `u_<identity>`. Debounced by `COGNEE_IDLE_DEBOUNCE_MS`; identical transcripts are skipped. |
 | tools | `cognee_memory_search` and `cognee_memory_remember`; neither accepts a user/dataset argument. |
 
-Identity is resolved from the session instruction entry `auth.user_id` (written by the
-trusted gateway through `PUT /api/experimental/session/{id}/instructions/entries/auth.user_id`).
-If no identity is bound, the plugin does **no** recall and **no** capture. It never reads a
-user id from prompt text or tool input.
+Identity is **instance-level**: one memory owner per deployment, read once at startup from
+`COGNEE_INSTANCE_ID` (or the legacy `COGNEE_DEFAULT_USER`). Every session on that pod recalls
+and captures into the same `u_<instance>` dataset, so worktrees, forks and child sessions
+cannot lose their identity. Per-session `auth.user_id` entries are only consulted when
+`COGNEE_MULTI_TENANT=1` is set explicitly. With no identity configured the plugin does
+**no** recall and **no** capture, and warns at startup. It never reads a user id from prompt
+text or tool input.
 
 ## Requirements
 
@@ -36,9 +39,11 @@ Then set the environment (Kubernetes Secret, never baked into the image):
 ```bash
 COGNEE_BASE_URL=http://cognee.cognee-trial.svc.cluster.local:8001
 COGNEE_USERS='{"xieyucheng":{"email":"xieyucheng@link-seek.dev","password":"..."},"yingxin":{"email":"yingxin@link-seek.dev","password":"..."}}'
-# Optional single-user fallback. Only for local/single-user pods. In a shared instance
-# leave this unset so a session without an identity entry fails closed.
-# COGNEE_DEFAULT_USER=xieyucheng
+# Instance identity: who owns this deployment's memory. Required unless the pod runs
+# in explicit multi-tenant mode (COGNEE_MULTI_TENANT=1 + SSO-injected auth.user_id).
+COGNEE_INSTANCE_ID=xieyucheng
+# COGNEE_DEFAULT_USER=xieyucheng   # legacy spelling, still accepted as the instance id
+# COGNEE_MULTI_TENANT=1            # shared instance: read auth.user_id per session instead
 # COGNEE_TOKEN=...            # static bearer token instead of login (single user only)
 ```
 
@@ -50,9 +55,11 @@ COGNEE_USERS='{"xieyucheng":{"email":"xieyucheng@link-seek.dev","password":"..."
 | `COGNEE_USERS` | `{}` | Direct-login credentials (single-user/local only). **Ignored with a warning in broker mode.** |
 | `COGNEE_BROKER_URL` | empty | Token broker base URL. When set, pods hold only `COGNEE_BROKER_TOKEN`. |
 | `COGNEE_BROKER_TOKEN` | empty | Per-identity broker token (broker binds it to one identity). |
-| `COGNEE_DEFAULT_USER` | empty | Fallback identity when a session has no `auth.user_id` entry. Leave empty for multi-user. |
-| `COGNEE_ALLOW_DEFAULT_IDENTITY` | `true` iff default user is set | Explicitly allow the fallback; set `0` in shared instances. |
-| `COGNEE_IDENTITY_KEY` | `auth.user_id` | Instruction entry key carrying the SSO subject. |
+| `COGNEE_INSTANCE_ID` | empty | Instance owner (one memory pool per pod). Required unless multi-tenant. |
+| `COGNEE_MULTI_TENANT` | `false` | Shared instance: read `auth.user_id` per session instead of a fixed owner. |
+| `COGNEE_DEFAULT_USER` | empty | Legacy alias for `COGNEE_INSTANCE_ID`. |
+| `COGNEE_ALLOW_DEFAULT_IDENTITY` | deprecated | No effect: there is no implicit fallback identity any more. |
+| `COGNEE_IDENTITY_KEY` | `auth.user_id` | Entry key read only in multi-tenant mode. |
 | `COGNEE_DATASET_PREFIX` | `u_` | Private dataset prefix. |
 | `COGNEE_CAPTURE` / `COGNEE_RECALL` | `true` | Enable capture / recall. |
 | `COGNEE_RECALL_TOP_K` | `8` | Chunks per recall. |
@@ -71,7 +78,11 @@ identity "xieyucheng" -> Cognee user xieyucheng@... -> dataset u_xieyucheng
 identity "yingxin"    -> Cognee user yingxin@...    -> dataset u_yingxin
 ```
 
-- A session's identity is read from `auth.user_id`; unknown identities fail closed.
+- The identity is the instance (`COGNEE_INSTANCE_ID`); all sessions share it. Multi-tenant
+  mode reads `auth.user_id` per session and fails closed for unknown identities.
+- Captured episodes are tagged `session:<id>` and `project:<name>` and carry a
+  `<!-- mem-session:<id> -->` marker, so recall can skip the current session (its content is
+  already in context) and future project-scoped filters stay possible.
 - Dataset names are sanitized (`^[a-z0-9_-]`, max 64 chars) so an identity cannot escape its prefix.
 - The plugin caches the dataset UUID per identity and always passes `datasetId` to
   remember/recall. Shared datasets (team/org) are intentionally not read in this version.
