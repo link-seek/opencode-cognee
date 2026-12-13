@@ -35,8 +35,15 @@ export function parseUsers(raw: string | undefined): Record<string, UserCredenti
 
 /** Redact credential-shaped content before it leaves the process. */
 export function scrub(text: string): string {
+  // Derived subset of link-seek/go-proxy rules.tsv (canonical source).
+  // Defense-in-depth for memory capture; the gateway remains authoritative.
   return text
     .replace(/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g, "[REDACTED PRIVATE KEY]")
+    .replace(/\bts(?:key-(?:auth|api)|kls)-[A-Za-z0-9_-]{8,}/g, "[REDACTED]")
+    .replace(/\bgithub_pat_[A-Za-z0-9_]{20,}/g, "[REDACTED]")
+    .replace(/\bLTAI[0-9A-Za-z]{12,24}\b/g, "[REDACTED]")
+    .replace(/\bhf_[A-Za-z0-9]{20,}\b/g, "[REDACTED]")
+    .replace(/\boc_sk_[A-Za-z0-9_-]{16,}\b/g, "[REDACTED]")
     .replace(/(api[_-]?key|token|secret|password|passwd|pwd|auth|bearer|access[_-]?key)\s*[:=]\s*['"]?[^\s'"]+/gi, "$1=[REDACTED]")
     .replace(/\b(AKIA|SK|ghp_|gho_|ghu_|xox[abp]|sk-)[A-Za-z0-9_\-]{12,}\b/g, "[REDACTED]")
     .replace(/\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g, "[REDACTED JWT]")
