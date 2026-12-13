@@ -27,8 +27,16 @@ user id from prompt text or tool input.
 
 ## Install
 
+**生产路径（推荐）**：由 `link-seek/docker-images` 构建 `opencode-tools` 镜像时按
+`ARG OPENCODE_COGNEE_VERSION` 从本仓 git tag 拉 tarball，把
+`.opencode/plugins/cognee/{index.ts,lib.ts}` 烘进镜像（版本以该 ARG 为准，
+`package.json` / git tag / 该 ARG 三处需同 PR 同步）。
+
+**npm 通道当前不可用**：`publish.yml` 在 `npm whoami` 鉴权步持续失败，仓内无 Release。
+下面的 `plugin add` 命令仅作历史参考，请勿在生产使用：
+
 ```bash
-opencode plugin add @linkseek/opencode-cognee@0.2.0
+# 历史示例（版本已过期且通道未通）：opencode plugin add @linkseek/opencode-cognee@0.2.0
 ```
 
 Then set the environment (Kubernetes Secret, never baked into the image):
