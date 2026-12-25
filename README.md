@@ -9,7 +9,7 @@ isolation through Cognee's EBAC (not application-side filtering).
 | Hook | Behavior |
 |---|---|
 | `session.context` | Retrieves up to `COGNEE_RECALL_TOP_K` chunks (`CHUNKS`, no LLM) from the identity's private dataset and injects them as an untrusted `<memory>` system block. First user message always recalls; later turns only on memory intent unless `COGNEE_RECALL_EVERY_TURN=1`. |
-| `experimental.idle` | Distills the session into one episode with a transient model call, scrubs secrets, and writes it to `u_<identity>`. Debounced by `COGNEE_IDLE_DEBOUNCE_MS`; identical transcripts are skipped. |
+| `experimental.idle` | Distills the session into one episode with a transient model call, scrubs secrets, and writes it to `u_<identity>` using `COGNEE_CAPTURE_MODE` (`add`: store-only until the next scheduled cognify; `remember`: immediate graph). Debounced by `COGNEE_IDLE_DEBOUNCE_MS`; identical transcripts are skipped. |
 | tools | `cognee_memory_search` and `cognee_memory_remember`; neither accepts a user/dataset argument. |
 
 Identity is resolved from the session instruction entry `auth.user_id` (written by the
@@ -63,11 +63,12 @@ COGNEE_USERS='{"xieyucheng":{"email":"xieyucheng@link-seek.dev","password":"..."
 | `COGNEE_IDENTITY_KEY` | `auth.user_id` | Instruction entry key carrying the SSO subject. |
 | `COGNEE_DATASET_PREFIX` | `u_` | Private dataset prefix. |
 | `COGNEE_CAPTURE` / `COGNEE_RECALL` | `true` | Enable capture / recall. |
+| `COGNEE_CAPTURE_MODE` | `remember` | Idle capture write mode: `remember` calls `/api/v1/remember` (add + immediate cognify); `add` calls `/api/v1/add` (store only, no chunk/embedding/graph until the next scheduled cognify). Unknown values fall back to `remember`. |
 | `COGNEE_RECALL_TOP_K` | `8` | Chunks per recall. |
 | `COGNEE_RECALL_EVERY_TURN` | `false` | Recall on every user turn (cost trade-off). |
 | `COGNEE_IDLE_DEBOUNCE_MS` | `120000` | Minimum gap between captures in one session. |
 | `COGNEE_MIN_TRANSCRIPT_CHARS` | `240` | Skip trivial sessions. |
-| `COGNEE_TIMEOUT_MS` | `15000` | Per-request timeout (remember uses 150s, recall 20s). |
+| `COGNEE_TIMEOUT_MS` | `15000` | Per-request timeout (remember/add uses 150s, recall 20s). |
 | `COGNEE_MAX_INJECT_CHARS` | `4000` | Recall injection budget. |
 | `COGNEE_MAX_TRANSCRIPT_CHARS` | `24000` | Transcript budget for distillation. |
 | `COGNEE_DEBUG` | `false` | Verbose logs (never logs secrets). |
