@@ -78,6 +78,7 @@ export interface Cfg {
   identityKey: string
   datasetPrefix: string
   capture: boolean
+  captureMode: "remember" | "add"
   recall: boolean
   recallTopK: number
   recallEveryTurn: boolean
@@ -101,6 +102,13 @@ function envInt(value: string | undefined, dflt: number) {
   return Number.isFinite(n) && n > 0 ? Math.floor(n) : dflt
 }
 
+function envCaptureMode(value: string | undefined): "remember" | "add" {
+  const mode = (value ?? "remember").trim().toLowerCase()
+  if (mode === "remember" || mode === "add") return mode
+  warn(`unknown COGNEE_CAPTURE_MODE=${value}; falling back to "remember"`)
+  return "remember"
+}
+
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): Cfg {
   const users = parseUsers(env.COGNEE_USERS)
   const singleEmail = env.COGNEE_USER_EMAIL
@@ -120,6 +128,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Cfg {
     identityKey: env.COGNEE_IDENTITY_KEY ?? DEFAULT_IDENTITY_KEY,
     datasetPrefix: env.COGNEE_DATASET_PREFIX ?? DEFAULT_DATASET_PREFIX,
     capture: envFlag(env.COGNEE_CAPTURE, true),
+    captureMode: envCaptureMode(env.COGNEE_CAPTURE_MODE),
     recall: envFlag(env.COGNEE_RECALL, true),
     recallTopK: envInt(env.COGNEE_RECALL_TOP_K, 8),
     recallEveryTurn: envFlag(env.COGNEE_RECALL_EVERY_TURN, false),
@@ -392,6 +401,26 @@ export class CogneeClient {
     }
   }
 
+  async add(text: string, nodeSets: string[]): Promise<void> {
+    const buildForm = (datasetId: string) => {
+      const form = new FormData()
+      form.append("raw_data", text)
+      form.append("datasetId", datasetId)
+      for (const tag of nodeSets) form.append("node_set", tag)
+      form.append("run_in_background", "true")
+      return form
+    }
+    await this.withFreshDataset(async (datasetId) => {
+      await this.request(
+        "/api/v1/add",
+        { method: "POST", body: buildForm(datasetId) },
+        REMEMBER_TIMEOUT_MS,
+        true,
+        () => buildForm(datasetId),
+      )
+    })
+  }
+
   async remember(text: string, nodeSets: string[]): Promise<void> {
     const buildForm = (datasetId: string) => {
       const form = new FormData()
@@ -589,9 +618,11 @@ const plugin: PluginNS.Plugin = {
             return
           }
           const cleaned = scrub(truncate(summary, 1_500))
-          await clientFor(identity).remember(cleaned, currentNodeSets())
+          const client = clientFor(identity)
+          if (cfg.captureMode === "add") await client.add(cleaned, currentNodeSets())
+          else await client.remember(cleaned, currentNodeSets())
           lastCapture.set(sessionID, { hash: transcriptHash, at: Date.now() })
-          log(cfg, `captured episode for ${identity} (${cleaned.length} chars)`)
+          log(cfg, `captured episode for ${identity} (${cleaned.length} chars, mode=${cfg.captureMode})`)
         } catch (error) {
           warn(`capture failed for ${identity}: ${String(error)}`)
           captureFailAt.set(sessionID, Date.now())
@@ -681,7 +712,7 @@ const plugin: PluginNS.Plugin = {
 
     log(
       cfg,
-      `ready: base=${cfg.baseUrl} users=${Object.keys(cfg.users).join(",") || "(none)"} capture=${cfg.capture} recall=${cfg.recall}`,
+      `ready: base=${cfg.baseUrl} users=${Object.keys(cfg.users).join(",") || "(none)"} capture=${cfg.capture} captureMode=${cfg.captureMode} recall=${cfg.recall}`,
     )
   },
 }
