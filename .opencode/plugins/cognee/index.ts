@@ -91,6 +91,8 @@ export interface Cfg {
   captureMode: "remember" | "add"
   captureQa: boolean
   captureTrace: boolean
+  capturePrompt: boolean
+  compactionAnchor: boolean
   captureTools: CapturePolicyOptionsSource
   captureDenyTools: CapturePolicyOptionsSource
   captureDenyPaths: CapturePolicyOptionsSource
@@ -156,6 +158,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Cfg {
     captureMode: envCaptureMode(env.COGNEE_CAPTURE_MODE),
     captureQa: envFlag(env.COGNEE_CAPTURE_QA, true),
     captureTrace: envFlag(env.COGNEE_CAPTURE_TRACE, true),
+    capturePrompt: envFlag(env.COGNEE_CAPTURE_PROMPT, true),
+    compactionAnchor: envFlag(env.COGNEE_COMPACTION_ANCHOR, true),
     captureTools: env.COGNEE_CAPTURE_TOOLS,
     captureDenyTools: env.COGNEE_CAPTURE_DENY_TOOLS,
     captureDenyPaths: env.COGNEE_CAPTURE_DENY_PATHS,
@@ -856,6 +860,25 @@ const plugin: PluginNS.Plugin = {
       })
     }
 
+    if (cfg.capturePrompt) {
+      await ctx.session.hook("prompt", async (input) => {
+        const identity = await resolveIdentity(input.sessionID)
+        if (!identity) return
+        const text = String((input.prompt as { text?: unknown })?.text ?? "").trim()
+        if (!text) return
+        const id = hash(`${input.sessionID}:prompt:${input.messageID}`)
+        enqueue(identity, id, canonicalSession(input.sessionID), {
+          type: "trace",
+          origin_function: "opencode.user_prompt",
+          status: "success",
+          generate_feedback_with_llm: false,
+          method_params: { cognee_capture_id: id, input: captureText(text) },
+          method_return_value: "",
+          node_set: nodeSets(),
+        } satisfies Entry)
+      })
+    }
+
     if (cfg.captureTrace) {
       await ctx.tool.hook("execute.after", async (input) => {
         if (input.tool.startsWith("cognee.") || input.tool.startsWith("memory_")) return
@@ -909,6 +932,18 @@ const plugin: PluginNS.Plugin = {
           const text = await recallFor(identity, query, event.sessionID)
           if (text) {
             event.system.push({ type: "text", text } as never)
+            if (cfg.compactionAnchor && cfg.capture) {
+              const id = hash(`${event.sessionID}:compaction-anchor:${event.system.length}`)
+              enqueue(identity, id, canonicalSession(event.sessionID), {
+                type: "trace",
+                origin_function: "opencode.compaction_anchor",
+                status: "success",
+                generate_feedback_with_llm: false,
+                method_params: { cognee_capture_id: id, input: "compaction anchor" },
+                method_return_value: captureText(text),
+                node_set: nodeSets(),
+              } satisfies Entry)
+            }
           }
         })
       }
@@ -991,6 +1026,8 @@ const plugin: PluginNS.Plugin = {
               capture: cfg.capture,
               captureQa: cfg.captureQa,
               captureTrace: cfg.captureTrace,
+              capturePrompt: cfg.capturePrompt,
+              compactionAnchor: cfg.compactionAnchor,
               recall: cfg.recall,
               recallEveryTurn: cfg.recallEveryTurn,
               searchType: cfg.recallSearchType,
