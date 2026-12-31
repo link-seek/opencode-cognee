@@ -15,9 +15,11 @@ import type { Plugin as PluginNS } from "@opencode/plugin"
 import {
   DEFAULT_DATASET_PREFIX,
   DEFAULT_IDENTITY_KEY,
-  buildTranscript,
+  cogneeSessionId,
+  extractQAPairs,
   hash,
   parseUsers,
+  qaMarker,
   renderMemory,
   safeDatasetName,
   scrub,
@@ -26,6 +28,14 @@ import {
   type SessionMessage,
   type UserCredential,
 } from "./lib.ts"
+import { Outbox, type Entry, type OutboxStatus } from "./outbox.ts"
+import {
+  buildCapturePolicy,
+  capturePolicyFromEnv,
+  isCogneeSelfReference,
+  redactValue,
+} from "./capture-policy.ts"
+import { trimRecallText } from "./recall-text.ts"
 
 // Named budgets (ms unless noted). Recall runs on the prompt path: keep the
 // recall budget short and fail-open so a slow Cognee never stalls the user.
@@ -79,16 +89,31 @@ export interface Cfg {
   datasetPrefix: string
   capture: boolean
   captureMode: "remember" | "add"
+  captureQa: boolean
+  captureTrace: boolean
+  captureTools: CapturePolicyOptionsSource
+  captureDenyTools: CapturePolicyOptionsSource
+  captureDenyPaths: CapturePolicyOptionsSource
+  captureRedact: boolean
+  captureRedactPatterns: CapturePolicyOptionsSource
   recall: boolean
   recallTopK: number
   recallEveryTurn: boolean
+  recallSearchType: string
+  compactionRecall: boolean
+  improveOnIdle: boolean
+  project: string
   idleDebounceMs: number
   minTranscriptChars: number
   timeoutMs: number
   maxInjectChars: number
   maxTranscriptChars: number
+  maxCaptureChars: number
+  stateDir: string
   debug: boolean
 }
+
+type CapturePolicyOptionsSource = string | readonly string[] | undefined
 
 export { DEFAULT_DATASET_PREFIX, DEFAULT_IDENTITY_KEY } from "./lib.ts"
 
@@ -129,14 +154,27 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Cfg {
     datasetPrefix: env.COGNEE_DATASET_PREFIX ?? DEFAULT_DATASET_PREFIX,
     capture: envFlag(env.COGNEE_CAPTURE, true),
     captureMode: envCaptureMode(env.COGNEE_CAPTURE_MODE),
+    captureQa: envFlag(env.COGNEE_CAPTURE_QA, true),
+    captureTrace: envFlag(env.COGNEE_CAPTURE_TRACE, true),
+    captureTools: env.COGNEE_CAPTURE_TOOLS,
+    captureDenyTools: env.COGNEE_CAPTURE_DENY_TOOLS,
+    captureDenyPaths: env.COGNEE_CAPTURE_DENY_PATHS,
+    captureRedact: envFlag(env.COGNEE_CAPTURE_REDACT, true),
+    captureRedactPatterns: env.COGNEE_CAPTURE_REDACT_PATTERNS,
     recall: envFlag(env.COGNEE_RECALL, true),
     recallTopK: envInt(env.COGNEE_RECALL_TOP_K, 8),
-    recallEveryTurn: envFlag(env.COGNEE_RECALL_EVERY_TURN, false),
+    recallEveryTurn: envFlag(env.COGNEE_RECALL_EVERY_TURN, true),
+    recallSearchType: env.COGNEE_RECALL_SEARCH_TYPE ?? "CHUNKS",
+    compactionRecall: envFlag(env.COGNEE_COMPACTION_RECALL, true),
+    improveOnIdle: envFlag(env.COGNEE_IMPROVE_ON_IDLE, true),
+    project: env.COGNEE_PROJECT ?? env.COGNEE_PROJECT_NODE_SET ?? "",
     idleDebounceMs: envInt(env.COGNEE_IDLE_DEBOUNCE_MS, 120_000),
-    minTranscriptChars: envInt(env.COGNEE_MIN_TRANSCRIPT_CHARS, 240),
+    minTranscriptChars: envInt(env.COGNEE_MIN_TRANSCRIPT_CHARS, 20),
     timeoutMs: envInt(env.COGNEE_TIMEOUT_MS, 15_000),
     maxInjectChars: envInt(env.COGNEE_MAX_INJECT_CHARS, 4_000),
     maxTranscriptChars: envInt(env.COGNEE_MAX_TRANSCRIPT_CHARS, 24_000),
+    maxCaptureChars: envInt(env.COGNEE_MAX_CAPTURE_CHARS, 8_000),
+    stateDir: env.COGNEE_STATE_DIR ?? "",
     debug: envFlag(env.COGNEE_DEBUG, false),
   }
 }
@@ -442,7 +480,74 @@ export class CogneeClient {
     })
   }
 
-  async recall(query: string, topK: number): Promise<RecallHit[]> {
+  /** Store a typed session entry (qa/trace) against the identity's dataset. */
+  async entry(sessionId: string, entry: Entry): Promise<void> {
+    await this.withFreshDataset(async (datasetId) => {
+      const res = await this.request(
+        "/api/v1/remember/entry",
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            dataset_id: datasetId,
+            session_id: sessionId,
+            entry,
+          }),
+        },
+        REMEMBER_TIMEOUT_MS,
+      )
+      const data = (await res.json().catch(() => ({}))) as { status?: string; error?: string }
+      if (data.error || data.status === "errored") throw new CogneeError("Cognee rejected the session entry", 422, "")
+    })
+  }
+
+  /** Ask Cognee to distil the session into graph memory. 404/405/422 = unsupported. */
+  async improve(sessionId: string): Promise<void> {
+    await this.withFreshDataset(async (datasetId) => {
+      await this.request(
+        "/api/v1/improve",
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            dataset_id: datasetId,
+            session_ids: [sessionId],
+            run_in_background: true,
+          }),
+        },
+        REMEMBER_TIMEOUT_MS,
+      )
+    })
+  }
+
+  /** Delete one captured item by Cognee data id. */
+  async forget(dataId: string): Promise<void> {
+    if (!dataId || !/^[0-9a-f-]{16,}$/i.test(dataId)) throw new CogneeError("dataId must be a UUID-like id", 400, "")
+    await this.withFreshDataset(async (datasetId) => {
+      await this.request(
+        "/api/v1/forget",
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ datasetId, dataId }),
+        },
+        REMEMBER_TIMEOUT_MS,
+      )
+    })
+  }
+
+  /** Best-effort reconciliation for an uncertain replay. */
+  async hasEntry(sessionId: string, marker: string): Promise<boolean> {
+    try {
+      const res = await this.request(`/api/v1/sessions/${encodeURIComponent(sessionId)}`, { method: "GET" }, 5_000)
+      const text = await res.text()
+      return marker.length > 0 && text.includes(marker)
+    } catch {
+      return false
+    }
+  }
+
+  async recall(query: string, topK: number, searchType = "CHUNKS"): Promise<RecallHit[]> {
     return this.withFreshDataset(async (datasetId) => {
       const res = await this.request(
         "/api/v1/recall",
@@ -452,16 +557,17 @@ export class CogneeClient {
           body: JSON.stringify({
             query,
             datasetIds: [datasetId],
-            searchType: "CHUNKS",
+            searchType,
             onlyContext: true,
             topK,
           }),
         },
         RECALL_TIMEOUT_MS,
       )
-      const items = (await res.json()) as Array<Record<string, unknown>>
+      const payload = (await res.json()) as unknown
+      const items = Array.isArray(payload) ? payload : []
       const out: RecallHit[] = []
-      for (const item of items) {
+      for (const item of items as Array<Record<string, unknown>>) {
         const text = [item.text, item.answer, item.context].find(
           (v): v is string => typeof v === "string" && Boolean(v.trim()),
         )
@@ -470,6 +576,7 @@ export class CogneeClient {
           text: text.trim(),
           dataset: typeof item.dataset_name === "string" ? item.dataset_name : undefined,
           source: typeof item.source === "string" ? item.source : undefined,
+          dataId: typeof item.data_id === "string" ? item.data_id : typeof item.id === "string" ? item.id : undefined,
         })
       }
       return out
@@ -477,18 +584,29 @@ export class CogneeClient {
   }
 }
 
-/** Extract text from one request message (`{role, content}`). */
+/** Extract text from one request message (`{role,content}` or `{type,text}`). */
 function requestMessageText(message: unknown): string {
-  const m = message as { role?: string; content?: unknown }
-  if (m?.role !== "user") return ""
+  const m = message as { role?: string; type?: string; text?: unknown; content?: unknown; parts?: unknown }
+  if ((m?.role ?? m?.type) !== "user") return ""
+  if (typeof m.text === "string") return m.text
   if (typeof m.content === "string") return m.content
-  if (Array.isArray(m.content)) {
-    return m.content
+  for (const source of [m.content, m.parts]) {
+    if (!Array.isArray(source)) continue
+    const text = source
       .filter((p): p is { type: string; text: string } => Boolean(p) && p.type === "text" && typeof p.text === "string")
       .map((p) => p.text)
       .join("\n")
+    if (text) return text
   }
   return ""
+}
+
+function safeJson(value: unknown): string {
+  try {
+    return JSON.stringify(value)
+  } catch {
+    return String(value)
+  }
 }
 
 const plugin: PluginNS.Plugin = {
@@ -496,17 +614,26 @@ const plugin: PluginNS.Plugin = {
   async setup(ctx) {
     const cfg = loadConfig()
     if (cfg.brokerUrl && Object.keys(cfg.users).length > 0) {
-      // Defense in depth: in broker mode the pods must hold only the broker token.
-      // Plaintext Cognee passwords in pod env defeat the isolation model.
       warn(`COGNEE_USERS is set but ignored in broker mode for ${Object.keys(cfg.users).join(",")}; keep passwords only in the broker Secret`)
     }
     const clients = new Map<string, CogneeClient>()
+    const outboxes = new Map<string, Outbox>()
+    const pumps = new Map<string, Promise<void>>()
     const identityCache = new Map<string, { value: string | null; at: number }>()
     const recallCache = new Map<string, { sig: string; text: string; identity: string }>()
-    const seenUser = new Set<string>()
     const lastCapture = new Map<string, { hash: string; at: number }>()
     const captureInflight = new Set<string>()
     const captureFailAt = new Map<string, number>()
+    const lastImprove = new Map<string, number>()
+    const policy = buildCapturePolicy({
+      tools: cfg.captureTools,
+      denyTools: cfg.captureDenyTools,
+      denyPaths: cfg.captureDenyPaths,
+      redact: cfg.captureRedact,
+      redactPatterns: cfg.captureRedactPatterns,
+    })
+    if (policy.error) warn(`capture disabled: ${policy.error}`)
+    if (policy.redactError) warn(`capture redaction disabled: ${policy.redactError}`)
 
     const clientFor = (identity: string) => {
       let client = clients.get(identity)
@@ -534,15 +661,12 @@ const plugin: PluginNS.Plugin = {
           value = cfg.defaultUser || null
         }
       } catch (error) {
-        // Fail closed: a lookup error must never bind the session to the shared
-        // default identity (that would mix tenants' recall/capture). The default
-        // applies only when the lookup succeeded and found no entry.
+        // Never bind a shared default identity on a failed lookup.
         log(cfg, `identity lookup failed for ${sessionID}: ${String(error)}`)
         value = null
       }
       if (value && cfg.brokerUrl) {
-        // No local credential check: the broker is the authority and rejects
-        // unknown identities at token time (fail-closed there too).
+        // Broker is the authority; it rejects unknown identities at token time.
       } else if (value && cfg.staticToken && value !== cfg.defaultUser) {
         warn(`static token mode cannot serve identity ${value}; memory disabled for this session`)
         value = null
@@ -554,75 +678,132 @@ const plugin: PluginNS.Plugin = {
       return value
     }
 
-    const currentNodeSets = () => ["episode", `date:${new Date().toISOString().slice(0, 10)}`]
+    const currentProject = () => cfg.project || ""
+    const nodeSets = () => {
+      const sets = ["episode", `date:${new Date().toISOString().slice(0, 10)}`]
+      if (currentProject()) sets.push(`project:${currentProject()}`)
+      return sets
+    }
 
-    /**
-     * Inject recalled memory into both channels. Dual injection is deliberate:
-     * the `event.system` block is the canonical channel, while the transient
-     * user message is a workaround for providers that under-weight appended
-     * system content (verified: recall broke when the user-channel copy was
-     * removed). Do not "dedupe" this without re-running the two-instance E2E.
-     * See README "Recall injection" for the full rationale.
-     */
+    const outboxFor = (identity: string) =>
+      new Outbox(`${cfg.baseUrl}|${identity}|${safeDatasetName(identity, cfg.datasetPrefix)}`, cfg.stateDir || undefined)
+
+    const captureText = (value: unknown): string => {
+      if (policy.redactError) return ""
+      let redacted = value
+      try {
+        redacted = redactValue(value, policy)
+      } catch {
+        redacted = value
+      }
+      const text = typeof redacted === "string" ? redacted : safeJson(redacted)
+      return truncate(text, cfg.maxCaptureChars)
+    }
+
+    const pump = (identity: string): Promise<void> => {
+      const existing = pumps.get(identity)
+      if (existing) return existing
+      const outbox = outboxFor(identity)
+      const run = outbox
+        .flush(
+          async (item) => {
+            const client = clientFor(identity)
+            if (item.entry.type === "qa" || item.entry.type === "trace") {
+              await client.entry(item.session, item.entry)
+            } else if (item.entry.type === "episode") {
+              const text = String(item.entry.text ?? "")
+              if (text) await client.remember(text, nodeSets())
+            }
+          },
+          async (item) => {
+            if (item.entry.type !== "qa" && item.entry.type !== "trace") return false
+            const marker = item.entry.type === "qa" ? String(item.entry.context ?? "") : String((item.entry.method_params as { cognee_capture_id?: unknown } | undefined)?.cognee_capture_id ?? "")
+            if (!marker) return false
+            return clientFor(identity).hasEntry(item.session, marker)
+          },
+        )
+        .catch((error) => {
+          captureFailAt.set(identity, Date.now())
+          log(cfg, `outbox pump paused: ${String(error)}`)
+        })
+        .finally(() => {
+          pumps.delete(identity)
+        })
+      pumps.set(identity, run)
+      return run
+    }
+
+    const enqueue = (identity: string, id: string, session: string, entry: Entry) => {
+      outboxFor(identity).enqueue(id, session, entry)
+      void pump(identity)
+    }
+
     const injectMemory = (event: { messages: unknown[]; system: unknown[] }, text: string) => {
       event.messages.unshift({ role: "user", content: [{ type: "text", text }] } as never)
       event.system.push({ type: "text", text } as never)
     }
 
-    if (cfg.capture) {
+    const recallFor = async (identity: string, query: string, sessionID: string): Promise<string> => {
+      if (!query.trim()) return ""
+      try {
+        const hits = await clientFor(identity).recall(truncate(query, 2_000), cfg.recallTopK, cfg.recallSearchType)
+        if (!hits.length) return ""
+        const cleaned = hits.map((hit) => {
+          try {
+            const trimmed = trimRecallText(hit.text, truncate(query, 2_000), cogneeSessionId("opencode", sessionID))
+            return trimmed.context || hit.text
+          } catch {
+            return hit.text
+          }
+        })
+        return renderMemory(cleaned.map((text) => ({ text })), cfg.maxInjectChars)
+      } catch (error) {
+        warn(`recall failed for ${identity}: ${String(error)}`)
+        return ""
+      }
+    }
+
+    if (cfg.captureQa) {
       await ctx.session.hook("experimental.idle", async ({ sessionID, background }) => {
-        if (background.length > 0) return // let background work finish; idle fires again
+        if (background.length > 0) return
         const identity = await resolveIdentity(sessionID)
         if (!identity) return
         const previous = lastCapture.get(sessionID)
         if (previous && Date.now() - previous.at < cfg.idleDebounceMs) return
         const failAt = captureFailAt.get(sessionID) ?? 0
         if (Date.now() - failAt < CAPTURE_FAIL_BACKOFF_MS) return
-        if (captureInflight.has(sessionID)) return // concurrent idle: one capture at a time
+        if (captureInflight.has(sessionID)) return
         captureInflight.add(sessionID)
-
         try {
           const messages = await ctx.session.context({ sessionID })
-          const transcript = buildTranscript(messages as SessionMessage[], cfg.maxTranscriptChars)
-          if (transcript.length < cfg.minTranscriptChars) return
-          const transcriptHash = hash(transcript)
-          if (previous?.hash === transcriptHash) return
-
-          let summary = ""
-          try {
-            const info = await ctx.session.get({ sessionID })
-            let model = info.model
-            if (!model) {
-              const dflt = await ctx.model.default()
-              if (dflt.data) model = { providerID: dflt.data.providerID, id: dflt.data.id }
-            }
-            if (model) {
-              const generated = await ctx.experimental.generate.text({
-                model,
-                prompt: `${EPISODE_PROMPT}\n\n<transcript>\n${transcript}\n</transcript>`,
+          const pairs = extractQAPairs(messages as SessionMessage[], cfg.maxCaptureChars)
+          if (!pairs.length) return
+          const newHash = hash(JSON.stringify(pairs))
+          if (previous?.hash === newHash) return
+          for (const pair of pairs) {
+            if (pair.question.length + pair.answer.length < cfg.minTranscriptChars) continue
+            const id = hash(`${sessionID}:qa:${pair.question}:${pair.answer}`)
+            enqueue(identity, id, sessionID, {
+              type: "qa",
+              question: captureText(pair.question),
+              answer: captureText(pair.answer),
+              context: qaMarker(id),
+              node_set: nodeSets(),
+            } satisfies Entry)
+          }
+          lastCapture.set(sessionID, { hash: newHash, at: Date.now() })
+          log(cfg, `queued ${pairs.length} QA pair(s) for ${identity}`)
+          await pump(identity).catch(() => {})
+          const status = outboxFor(identity).status()
+          if (cfg.improveOnIdle && status.pending === 0 && status.uncertain === 0) {
+            const last = lastImprove.get(sessionID) ?? 0
+            if (Date.now() - last > 5 * 60_000) {
+              lastImprove.set(sessionID, Date.now())
+              await clientFor(identity).improve(cogneeSessionId("opencode", sessionID)).catch((error) => {
+                log(cfg, `improve skipped: ${String(error)}`)
               })
-              summary = generated.text.trim()
             }
-          } catch (error) {
-            log(cfg, `distill failed for ${sessionID}: ${String(error)}`)
           }
-
-          if (!summary) {
-            // Skip: persisting raw transcript when the distiller (the safety
-            // layer) failed would store the most secret-rich text verbatim.
-            lastCapture.set(sessionID, { hash: transcriptHash, at: Date.now() })
-            return
-          }
-          if (/^SKIP$/i.test(summary)) {
-            lastCapture.set(sessionID, { hash: transcriptHash, at: Date.now() })
-            return
-          }
-          const cleaned = scrub(truncate(summary, 1_500))
-          const client = clientFor(identity)
-          if (cfg.captureMode === "add") await client.add(cleaned, currentNodeSets())
-          else await client.remember(cleaned, currentNodeSets())
-          lastCapture.set(sessionID, { hash: transcriptHash, at: Date.now() })
-          log(cfg, `captured episode for ${identity} (${cleaned.length} chars, mode=${cfg.captureMode})`)
         } catch (error) {
           warn(`capture failed for ${identity}: ${String(error)}`)
           captureFailAt.set(sessionID, Date.now())
@@ -632,38 +813,62 @@ const plugin: PluginNS.Plugin = {
       })
     }
 
+    if (cfg.captureTrace) {
+      await ctx.tool.hook("execute.after", async (input) => {
+        if (input.tool.startsWith("cognee.") || input.tool.startsWith("memory_")) return
+        if (policy.error) return
+        if (isCogneeSelfReference(input.input)) return
+        if (!policy.allowTool(input.tool, input.input)) return
+        const identity = await resolveIdentity(input.sessionID)
+        if (!identity) return
+        const id = hash(`${input.sessionID}:tool:${input.id}`)
+        const status = input.status === "completed" ? "success" : "error"
+        enqueue(identity, id, input.sessionID, {
+          type: "trace",
+          origin_function: input.tool,
+          status,
+          generate_feedback_with_llm: false,
+          method_params: {
+            cognee_capture_id: id,
+            input: captureText(input.input),
+          },
+          method_return_value: captureText(input.status === "completed" ? input.result : input.error),
+        } satisfies Entry)
+      })
+    }
+
     if (cfg.recall) {
       await ctx.session.hook("context", async (event) => {
         const identity = await resolveIdentity(event.sessionID)
         if (!identity) return
-
-        const lastUser = [...event.messages].reverse().find((m) => (m as { role?: string }).role === "user")
+        const lastUser = [...event.messages].reverse().find((message) => requestMessageText(message))
         const query = requestMessageText(lastUser).trim()
         if (!query) return
-
         const signature = hash(query)
         const cached = recallCache.get(event.sessionID)
-        // The cache entry carries its identity: a session rebound to another
-        // identity must never receive the previous identity's memory block.
         if (cached && cached.identity === identity && cached.sig === signature) {
           if (cached.text) injectMemory(event as unknown as { messages: unknown[]; system: unknown[] }, cached.text)
           return
         }
-        const first = !seenUser.has(event.sessionID)
-        seenUser.add(event.sessionID)
-        if (!first && !cfg.recallEveryTurn && !INTENT_RE.test(query)) return
-
-        try {
-          const hits = await clientFor(identity).recall(truncate(query, 2_000), cfg.recallTopK)
-          const text = hits.length > 0 ? renderMemory(hits, cfg.maxInjectChars) : ""
-          recallCache.set(event.sessionID, { sig: signature, text, identity })
-          if (!text) return
-          injectMemory(event as unknown as { messages: unknown[]; system: unknown[] }, text)
-          log(cfg, `recalled ${hits.length} hits for ${identity}`)
-        } catch (error) {
-          warn(`recall failed for ${identity}: ${String(error)}`)
-        }
+        if (!cfg.recallEveryTurn && !INTENT_RE.test(query)) return
+        const text = await recallFor(identity, query, event.sessionID)
+        recallCache.set(event.sessionID, { sig: signature, text, identity })
+        if (text) injectMemory(event as unknown as { messages: unknown[]; system: unknown[] }, text)
       })
+
+      if (cfg.compactionRecall) {
+        await ctx.session.hook("compaction", async (event) => {
+          const identity = await resolveIdentity(event.sessionID)
+          if (!identity) return
+          const lastUser = [...event.messages].reverse().find((message) => requestMessageText(message))
+          const query = requestMessageText(lastUser).trim()
+          if (!query) return
+          const text = await recallFor(identity, query, event.sessionID)
+          if (text) {
+            event.system.push({ type: "text", text } as never)
+          }
+        })
+      }
     }
 
     await ctx.tool.transform((editor) => {
@@ -671,7 +876,7 @@ const plugin: PluginNS.Plugin = {
       editor.add({
         name: "memory_search",
         description:
-          "Search the user's long-term memory for preferences, past decisions, or project facts. Use when the user refers to earlier sessions or asks why a choice was made.",
+          "Search the user's long-term memory for preferences, past decisions, project facts, and earlier work. Use when the user refers to earlier sessions or asks why a choice was made.",
         input: {
           type: "object",
           properties: { query: { type: "string", description: "What to search for" } },
@@ -684,7 +889,7 @@ const plugin: PluginNS.Plugin = {
           if (!query) return { content: "query is required" }
           const identity = await resolveIdentity(context.sessionID)
           if (!identity) return { content: "No memory identity is bound to this session." }
-          const hits = await clientFor(identity).recall(truncate(query, 2_000), cfg.recallTopK)
+          const hits = await clientFor(identity).recall(truncate(query, 2_000), cfg.recallTopK, cfg.recallSearchType)
           if (hits.length === 0) return { content: "No matching memories." }
           return { content: renderMemory(hits, cfg.maxInjectChars) }
         },
@@ -704,15 +909,60 @@ const plugin: PluginNS.Plugin = {
           if (!text) return { content: "text is required" }
           const identity = await resolveIdentity(context.sessionID)
           if (!identity) return { content: "No memory identity is bound to this session." }
-          await clientFor(identity).remember(scrub(truncate(text, 1_500)), currentNodeSets())
+          await clientFor(identity).remember(scrub(truncate(text, 1_500)), nodeSets())
           return { content: "Stored." }
+        },
+      })
+      editor.add({
+        name: "memory_forget",
+        description: "Delete one captured memory item by its Cognee data id (returned in memory status/provenance when available).",
+        input: {
+          type: "object",
+          properties: { dataId: { type: "string", description: "Cognee data/item id" } },
+          required: ["dataId"],
+          additionalProperties: false,
+        },
+        execute: async (raw: unknown, context) => {
+          const input = (raw ?? {}) as { dataId?: unknown }
+          const dataId = typeof input.dataId === "string" ? input.dataId.trim() : ""
+          if (!dataId) return { content: "dataId is required" }
+          const identity = await resolveIdentity(context.sessionID)
+          if (!identity) return { content: "No memory identity is bound to this session." }
+          await clientFor(identity).forget(dataId)
+          return { content: "Forgotten." }
+        },
+      })
+      editor.add({
+        name: "memory_status",
+        description: "Show the bound memory identity, dataset, outbox backlog, and recall/capture settings.",
+        input: { type: "object", properties: {}, additionalProperties: false },
+        execute: async (_raw: unknown, context) => {
+          const identity = await resolveIdentity(context.sessionID)
+          if (!identity) return { content: "No memory identity is bound to this session." }
+          const status = outboxFor(identity).status()
+          return {
+            content: safeJson({
+              identity,
+              dataset: safeDatasetName(identity, cfg.datasetPrefix),
+              baseUrl: cfg.baseUrl,
+              capture: cfg.capture,
+              captureQa: cfg.captureQa,
+              captureTrace: cfg.captureTrace,
+              recall: cfg.recall,
+              recallEveryTurn: cfg.recallEveryTurn,
+              searchType: cfg.recallSearchType,
+              compactionRecall: cfg.compactionRecall,
+              project: currentProject(),
+              outbox: status,
+            }),
+          }
         },
       })
     })
 
     log(
       cfg,
-      `ready: base=${cfg.baseUrl} users=${Object.keys(cfg.users).join(",") || "(none)"} capture=${cfg.capture} captureMode=${cfg.captureMode} recall=${cfg.recall}`,
+      `ready: base=${cfg.baseUrl} users=${Object.keys(cfg.users).join(",") || "(none)"} capture=${cfg.capture} qa=${cfg.captureQa} trace=${cfg.captureTrace} recall=${cfg.recall} everyTurn=${cfg.recallEveryTurn}`,
     )
   },
 }

@@ -53,6 +53,89 @@ export function truncate(text: string, max: number): string {
   return text.length > max ? text.slice(0, max) + "\n[truncated]" : text
 }
 
+/** Official Cognee integration session-id rule: keep ASCII [A-Za-z0-9-_.], replace others, trim ./_ , cap 120. */
+export function sanitizeNativeSessionId(value: string): string {
+  return Array.from(String(value))
+    .map((ch) => (/[A-Za-z0-9\-_.]/.test(ch) ? ch : "_"))
+    .join("")
+    .replace(/^[._]+|[._]+$/g, "")
+    .slice(0, 120)
+}
+
+/** Canonical Cognee session id used by all Cognee integrations: `{agent}_{native}`. */
+export function cogneeSessionId(agent: string, native: string): string {
+  return `${agent}_${sanitizeNativeSessionId(native)}`
+}
+
+/**
+ * Official dataset-name sanitization (conformance/dataset_name_cases.json):
+ * trim, collapse runs of spaces and dots into "_", empty -> fallback.
+ * Identity datasets keep using safeDatasetName, which is intentionally stricter.
+ */
+export function sanitizeDatasetName(name: string, fallback = "agent_sessions"): string {
+  const raw = String(name).trim()
+  const cleaned = raw.replace(/[ .]+/g, "_")
+  return cleaned.replace(/_/g, "") === "" && !/^_+$/.test(raw) ? fallback : cleaned
+}
+
+/** Stable marker stored inside a QA entry so an ambiguous replay can be reconciled. */
+export function qaMarker(id: string): string {
+  return `opencode_capture:${id}`
+}
+
+interface TextPart {
+  type?: string
+  text?: string
+}
+
+/**
+ * Extract completed user/assistant QA pairs from a Session context array.
+ * Supports both the compact `{type, text, content}` shape used by OpenCode v2
+ * tests and the `{role, parts}` shape used by native session messages.
+ */
+export function extractQAPairs(messages: readonly unknown[], maxChars = 8000): Array<{ question: string; answer: string }> {
+  const normalized: Array<{ role: "user" | "assistant"; text: string }> = []
+  for (const raw of messages) {
+    const m = raw as {
+      type?: string
+      role?: string
+      text?: unknown
+      content?: unknown
+      parts?: unknown
+    }
+    const role = (m?.role ?? m?.type) === "assistant" ? "assistant" : (m?.role ?? m?.type) === "user" ? "user" : null
+    if (!role) continue
+    let text = ""
+    if (typeof m.text === "string") text = m.text
+    const partSources = [m.content, m.parts]
+    for (const source of partSources) {
+      if (Array.isArray(source)) {
+        const parts = source as TextPart[]
+        const joined = parts
+          .filter((p) => p && p.type === "text" && typeof p.text === "string")
+          .map((p) => p.text!.trim())
+          .filter(Boolean)
+          .join("\n")
+        if (joined) text = joined
+      }
+    }
+    if (!text.trim()) continue
+    normalized.push({ role, text: truncate(text.trim(), maxChars) })
+  }
+  const pairs: Array<{ question: string; answer: string }> = []
+  let pending: string | null = null
+  for (const message of normalized) {
+    if (message.role === "user") {
+      pending = message.text
+    } else if (pending) {
+      pairs.push({ question: pending, answer: message.text })
+      pending = null
+    }
+  }
+  return pairs
+}
+
+
 /**
  * Canonical dataset name for an identity. All scripts and the plugin must use
  * this (never hand-rolled variants) so one identity maps to one dataset.
@@ -78,6 +161,7 @@ export interface RecallHit {
   text: string
   dataset?: string
   source?: string
+  dataId?: string
 }
 
 /**

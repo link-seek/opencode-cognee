@@ -1,16 +1,24 @@
 # opencode-cognee
 
-OpenCode v2 long-term memory backed by [Cognee](https://github.com/topoteretes/cognee).
-Auto-recall on session start / memory intent, capture on session idle, per-user dataset
-isolation through Cognee's EBAC (not application-side filtering).
+Cognee-backed long-term memory for coding harnesses. OpenCode v2 is the first
+adapter; DSH has a port only until its adapter is implemented. Per-user dataset
+isolation is enforced by Cognee EBAC, not by application-side filtering.
+
+Architecture and the DSH extension boundary: [`docs/architecture.md`](docs/architecture.md).
 
 ## What it does
 
-| Hook | Behavior |
+| Component | Behavior |
 |---|---|
-| `session.context` | Retrieves up to `COGNEE_RECALL_TOP_K` chunks (`CHUNKS`, no LLM) from the identity's private dataset and injects them as an untrusted `<memory>` system block. First user message always recalls; later turns only on memory intent unless `COGNEE_RECALL_EVERY_TURN=1`. |
-| `experimental.idle` | Distills the session into one episode with a transient model call, scrubs secrets, and writes it to `u_<identity>` using `COGNEE_CAPTURE_MODE` (`add`: store-only until the next scheduled cognify; `remember`: immediate graph). Debounced by `COGNEE_IDLE_DEBOUNCE_MS`; identical transcripts are skipped. |
-| tools | `cognee_memory_search` and `cognee_memory_remember`; neither accepts a user/dataset argument. |
+| `session.context` | Recalls from the identity's private dataset every request (default; configurable) and injects a bounded, untrusted memory block. |
+| `session.compaction` | Adds a memory anchor before context compaction. |
+| `tool.execute.after` | Queues allowed tool traces after capture policy + redaction; sensitive paths never leave the process. |
+| `experimental.idle` | Extracts completed QA pairs, queues them, flushes the durable outbox, and asks Cognee to improve the session graph. |
+| tools | `memory_search`, `memory_remember`, `memory_forget`, `memory_status`; none accepts an identity/dataset argument. |
+
+All captures go through a durable local outbox (atomic write, PID lock,
+idempotency, uncertain-replay reconciliation). Capture fails closed; recall
+fails open. Identity is fail-closed and never read from prompt text.
 
 Identity is resolved from the session instruction entry `auth.user_id` (written by the
 trusted gateway through `PUT /api/experimental/session/{id}/instructions/entries/auth.user_id`).
@@ -29,7 +37,7 @@ user id from prompt text or tool input.
 
 **生产路径（推荐）**：由 `link-seek/docker-images` 构建 `opencode-tools` 镜像时按
 `ARG OPENCODE_COGNEE_VERSION` 从本仓 git tag 拉 tarball，把
-`.opencode/plugins/cognee/{index.ts,lib.ts}` 烘进镜像（版本以该 ARG 为准，
+整个 `.opencode/plugins/cognee/` 目录烘进镜像（版本以该 ARG 为准，
 `package.json` / git tag / 该 ARG 三处需同 PR 同步）。
 
 **npm 通道当前不可用**：`publish.yml` 在 `npm whoami` 鉴权步持续失败，仓内无 Release。
@@ -63,11 +71,20 @@ COGNEE_USERS='{"xieyucheng":{"email":"xieyucheng@link-seek.dev","password":"..."
 | `COGNEE_IDENTITY_KEY` | `auth.user_id` | Instruction entry key carrying the SSO subject. |
 | `COGNEE_DATASET_PREFIX` | `u_` | Private dataset prefix. |
 | `COGNEE_CAPTURE` / `COGNEE_RECALL` | `true` | Enable capture / recall. |
-| `COGNEE_CAPTURE_MODE` | `remember` | Idle capture write mode: `remember` calls `/api/v1/remember` (add + immediate cognify); `add` calls `/api/v1/add` (store only, no chunk/embedding/graph until the next scheduled cognify). Unknown values fall back to `remember`. |
+| `COGNEE_CAPTURE_QA` / `COGNEE_CAPTURE_TRACE` | `true` | Enable completed QA / tool-trace capture. |
+| `COGNEE_CAPTURE_TOOLS` / `COGNEE_CAPTURE_DENY_TOOLS` | `*` / empty | Tool allow/deny patterns (glob or `Tool(prefix:*)`). |
+| `COGNEE_CAPTURE_DENY_PATHS` | built-in secret paths | Extra sensitive path globs. |
+| `COGNEE_CAPTURE_REDACT` | `true` | Recursive redaction before truncation; a bad pattern disables capture (fail-closed). |
+| `COGNEE_STATE_DIR` | `~/.local/share/opencode/cognee` | Durable outbox directory (inside the OpenCode data PVC). |
+| `COGNEE_SEARCH_TYPE` | `CHUNKS` | Cognee recall search type (e.g. `GRAPH_COMPLETION`). |
+| `COGNEE_COMPACTION_RECALL` | `true` | Inject memory before context compaction. |
+| `COGNEE_IMPROVE_ON_IDLE` | `true` | Run Cognee improve after a clean idle flush (5-minute per-session cooldown). |
+| `COGNEE_PROJECT` | empty | Optional project node-set tag for writes/recall context. |
 | `COGNEE_RECALL_TOP_K` | `8` | Chunks per recall. |
-| `COGNEE_RECALL_EVERY_TURN` | `false` | Recall on every user turn (cost trade-off). |
+| `COGNEE_RECALL_EVERY_TURN` | `true` | Recall on every request; set `0` for first-turn + memory-intent only. |
 | `COGNEE_IDLE_DEBOUNCE_MS` | `120000` | Minimum gap between captures in one session. |
-| `COGNEE_MIN_TRANSCRIPT_CHARS` | `240` | Skip trivial sessions. |
+| `COGNEE_MIN_TRANSCRIPT_CHARS` | `20` | Skip QA pairs shorter than this. |
+| `COGNEE_MAX_CAPTURE_CHARS` | `8000` | Per-field capture budget. |
 | `COGNEE_TIMEOUT_MS` | `15000` | Per-request timeout (remember/add uses 150s, recall 20s). |
 | `COGNEE_MAX_INJECT_CHARS` | `4000` | Recall injection budget. |
 | `COGNEE_MAX_TRANSCRIPT_CHARS` | `24000` | Transcript budget for distillation. |
@@ -124,21 +141,23 @@ node scripts/provision-users.mjs \
 
 ```bash
 npm install
-npm test          # 15 unit tests, fake Cognee REST server, no cluster required
+npm test          # conformance fixtures + outbox + fake REST integration
 npm run typecheck
 ```
 
-The tests cover: secret redaction, dataset sanitization, login/dataset/remember/recall,
-cross-identity 403, identity fail-closed, idle capture targeting, and absence of identity
-parameters in tools.
+Tests cover:
+- 236 upstream conformance cases (capture policy, recall text, session id, dataset name)
+- durable outbox restart / dedupe / ambiguous replay / stale-lock recovery
+- identity isolation, fail-closed behavior, cross-identity 403
+- QA + tool trace capture, compaction recall, every-turn recall, tools, redaction
+- fake Cognee REST integration and env isolation (tests clear host `COGNEE_*` first)
 
 ## Notes / limits
 
-- Recall is `CHUNKS` only (0 LLM). Graph/completion search is a future option.
-- Capture costs one model call per debounced idle; the deterministic fallback stores a
-  scrubbed trace if the model call fails.
-- Cognee must be the only writer to its data directory. Run the REST API as the sole
-  writer and put the MCP server in API-proxy mode (`--api-url`) if both are needed.
+- Recall defaults to every request, `CHUNKS`; `COGNEE_SEARCH_TYPE=GRAPH_COMPLETION` is available for graph answers (slower).
+- QA/trace capture needs no model call; `improve` runs on idle after the outbox is clean.
+- The outbox is single-writer per `baseUrl + identity + dataset`; do not run two writers with the same state dir on the same volume.
+- Cognee must be the only writer to its data directory. Run the REST API as the sole writer and put the MCP server in API-proxy mode (`--api-url`) if both are needed.
 
 
 ## Kubernetes / image integration (link-seek)
@@ -161,6 +180,11 @@ COGNEE_BROKER_URL=http://cognee-token-broker.cognee-trial.svc.cluster.local:8787
 COGNEE_BROKER_TOKEN=<pod-scoped broker token>
 COGNEE_ALLOW_DEFAULT_IDENTITY=0
 COGNEE_IDLE_DEBOUNCE_MS=60000
+COGNEE_CAPTURE_QA=true
+COGNEE_CAPTURE_TRACE=true
+COGNEE_RECALL_EVERY_TURN=true
+COGNEE_COMPACTION_RECALL=true
+COGNEE_STATE_DIR=/root/.local/share/opencode/cognee
 ```
 
 Recall is injected **twice** for reliability: appended to `event.system` and inserted
