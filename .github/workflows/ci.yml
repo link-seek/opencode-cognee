@@ -17,3 +17,7 @@ jobs:
       - run: npm ci
       - run: npm run typecheck
       - run: npm test
+      - name: DSH bundle smoke
+        run: |
+          npm run bundle:dsh
+          node -e "import('./dist/dsh-plugin/adapters/dsh/index.ts').then((m) => { if (typeof m.apply !== 'function') throw new Error('missing apply'); console.log('dsh bundle ok') })"
