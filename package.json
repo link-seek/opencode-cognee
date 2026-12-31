@@ -1,13 +1,15 @@
 {
   "name": "@linkseek/opencode-cognee",
-  "version": "0.5.1",
-  "description": "OpenCode v2 long-term memory plugin backed by Cognee REST (per-user datasets, auto-recall, idle capture)",
+  "version": "0.6.0",
+  "description": "Cognee-backed long-term memory for coding harnesses: durable outbox, QA/trace capture, per-user EBAC, OpenCode adapter, DSH adapter port",
   "type": "module",
   "main": ".opencode/plugins/cognee/index.ts",
   "files": [
     ".opencode/",
+    "ports/",
     "scripts/",
     "README.md",
+    "THIRD_PARTY_NOTICES.md",
     "LICENSE"
   ],
   "scripts": {

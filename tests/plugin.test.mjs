@@ -2,6 +2,8 @@ import { test } from "node:test"
 import assert from "node:assert/strict"
 import { createServer } from "node:http"
 import { randomUUID } from "node:crypto"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 
 const mod = await import("../.opencode/plugins/cognee/index.ts")
 const { scrub, truncate, safeDatasetName, parseUsers, hash, buildTranscript, renderMemory, CogneeClient, loadConfig } = mod
@@ -23,6 +25,7 @@ function startFakeCognee() {
   const tokens = new Map()
   const datasets = new Map() // id -> {name, owner}
   const memories = [] // {owner, datasetId, text}
+  const entries = [] // {owner, session, entry}
   const calls = []
   const seeds = new Map() // owner -> text inserted into the first dataset created
 
@@ -73,6 +76,27 @@ function startFakeCognee() {
       return json(res, 200, { status: "running" })
     }
 
+    if (req.method === "POST" && url.pathname === "/api/v1/remember/entry") {
+      const payload = JSON.parse(body.toString() || "{}")
+      const ds = datasets.get(payload.dataset_id)
+      if (!ds || ds.owner !== who) return json(res, 403, { detail: "PermissionDeniedError" })
+      entries.push({ owner: who, session: payload.session_id, entry: payload.entry })
+      return json(res, 200, { status: "session_stored", entry_id: randomUUID() })
+    }
+
+    if (req.method === "POST" && url.pathname === "/api/v1/improve") {
+      return json(res, 200, { status: "running" })
+    }
+
+    if (req.method === "GET" && url.pathname.startsWith("/api/v1/sessions/")) {
+      const session = decodeURIComponent(url.pathname.slice("/api/v1/sessions/".length))
+      return json(res, 200, entries.filter((e) => e.session === session && e.owner === who))
+    }
+
+    if (req.method === "POST" && url.pathname === "/api/v1/forget") {
+      return json(res, 200, { status: "forgotten" })
+    }
+
     if (req.method === "POST" && url.pathname === "/api/v1/recall") {
       const payload = JSON.parse(body.toString() || "{}")
       // Test hook: deterministic ACL denial independent of dataset state.
@@ -93,7 +117,7 @@ function startFakeCognee() {
 
   return new Promise((resolve) => {
     server.listen(0, "127.0.0.1", () => {
-      resolve({ server, port: server.address().port, calls, datasets, memories, seeds, tokens })
+      resolve({ server, port: server.address().port, calls, datasets, memories, entries, seeds, tokens })
     })
   })
 }
@@ -148,9 +172,11 @@ test("config defaults stay conservative", () => {
   const cfg = loadConfig({})
   assert.equal(cfg.defaultUser, "")
   assert.equal(cfg.allowDefaultIdentity, false)
-  assert.equal(cfg.recallEveryTurn, false)
+  assert.equal(cfg.recallEveryTurn, true)
   assert.equal(cfg.capture, true)
   assert.equal(cfg.recall, true)
+  assert.equal(cfg.captureQa, true)
+  assert.equal(cfg.captureTrace, true)
 })
 
 test("Cognee client: login, create dataset, remember, recall", async () => {
@@ -282,6 +308,9 @@ function fakeHost({ identity, users, model = { providerID: "p", id: "m" } } = {}
       },
       tool: {
         transform: async (cb) => cb({ namespace: () => {}, add: (t) => tools.push(t) }),
+        hook: async (name, cb) => {
+          hooks[`tool.${name}`] = cb
+        },
       },
       storage: { set: async () => {}, get: async () => undefined, remove: async () => {} },
     },
@@ -290,8 +319,10 @@ function fakeHost({ identity, users, model = { providerID: "p", id: "m" } } = {}
 }
 
 async function loadPluginWithHost(host, port) {
-  // setup() reads env once; point it at the fake server for this call only.
+  // setup() reads env once; tests must not inherit the host pod's real COGNEE_* config.
   const prev = { ...process.env }
+  for (const key of Object.keys(process.env)) if (key.startsWith("COGNEE_")) delete process.env[key]
+  const stateDir = join(tmpdir(), `cognee-test-${randomUUID()}`)
   Object.assign(process.env, {
     COGNEE_BASE_URL: `http://127.0.0.1:${port}`,
     COGNEE_USERS: JSON.stringify({
@@ -303,9 +334,13 @@ async function loadPluginWithHost(host, port) {
     COGNEE_DEBUG: "0",
     COGNEE_IDLE_DEBOUNCE_MS: "1",
     COGNEE_MIN_TRANSCRIPT_CHARS: "10",
+    COGNEE_STATE_DIR: stateDir,
+    COGNEE_IMPROVE_ON_IDLE: "0",
   })
   try {
     await mod.default.setup(host.ctx)
+    host.stateDir = stateDir
+    return stateDir
   } finally {
     for (const key of Object.keys(process.env)) if (!(key in prev)) delete process.env[key]
     Object.assign(process.env, prev)
@@ -354,9 +389,10 @@ test("plugin: idle capture writes only to the bound identity's dataset", async (
   try {
     await loadPluginWithHost(host, fake.port)
     await host.hooks["experimental.idle"]({ sessionID: "s3", background: [] })
-    assert.equal(fake.memories.length, 1)
-    assert.equal(fake.memories[0].owner, "yingxin")
-    assert.match(fake.memories[0].text, /k3s/)
+    assert.equal(fake.entries.length, 1)
+    assert.equal(fake.entries[0].owner, "yingxin")
+    assert.match(fake.entries[0].entry.question, /k3s/)
+    assert.equal(fake.entries[0].entry.type, "qa")
   } finally {
     fake.server.close()
   }
@@ -381,7 +417,7 @@ test("plugin: unknown identity fails closed (no fallback, no network)", async ()
 test("plugin: tools never accept an identity argument", async () => {
   const host = fakeHost({ identity: "xieyucheng" })
   await loadPluginWithHost(host, 1)
-  assert.equal(host.tools.length, 2)
+  assert.equal(host.tools.length, 4)
   for (const tool of host.tools) {
     const props = Object.keys(tool.input.properties ?? {})
     assert.ok(!props.includes("user_id"))
@@ -499,7 +535,7 @@ test("recall cache: rebound session never sees the previous identity's text", as
   }
 })
 
-test("capture: concurrent idle hooks store a single episode", async () => {
+test("capture: concurrent idle hooks store a single QA entry", async () => {
   const fake = await startFakeCognee()
   const host = fakeHost({ identity: "yingxin" })
   try {
@@ -508,7 +544,103 @@ test("capture: concurrent idle hooks store a single episode", async () => {
       host.hooks["experimental.idle"]({ sessionID: "race", background: [] }),
       host.hooks["experimental.idle"]({ sessionID: "race", background: [] }),
     ])
-    assert.equal(fake.memories.length, 1)
+    assert.equal(fake.entries.length, 1)
+  } finally {
+    fake.server.close()
+  }
+})
+
+test("capture: tool trace is queued with redaction and capture policy", async () => {
+  const fake = await startFakeCognee()
+  const host = fakeHost({ identity: "xieyucheng" })
+  try {
+    await loadPluginWithHost(host, fake.port)
+    await host.hooks["tool.execute.after"]({
+      tool: "Bash",
+      sessionID: "trace-1",
+      id: "call-1",
+      input: { command: "echo api_key=super-secret" },
+      status: "completed",
+      result: { output: "done" },
+    })
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    assert.equal(fake.entries.length, 1)
+    assert.equal(fake.entries[0].entry.type, "trace")
+    assert.equal(fake.entries[0].entry.origin_function, "Bash")
+    const stored = JSON.stringify(fake.entries[0].entry)
+    assert.ok(!stored.includes("super-secret"))
+  } finally {
+    fake.server.close()
+  }
+})
+
+test("capture: sensitive tool paths are never queued", async () => {
+  const fake = await startFakeCognee()
+  const host = fakeHost({ identity: "yingxin" })
+  try {
+    await loadPluginWithHost(host, fake.port)
+    await host.hooks["tool.execute.after"]({
+      tool: "Read",
+      sessionID: "trace-2",
+      id: "call-2",
+      input: { file_path: "/repo/.env.production" },
+      status: "completed",
+      result: { output: "secret" },
+    })
+    await new Promise((resolve) => setTimeout(resolve, 30))
+    assert.equal(fake.entries.length, 0)
+  } finally {
+    fake.server.close()
+  }
+})
+
+test("compaction: injects the bound identity's memory before context compression", async () => {
+  const fake = await startFakeCognee()
+  fake.seeds.set("xieyucheng", "xie prefers k3s and Flux")
+  const host = fakeHost({ identity: "xieyucheng" })
+  try {
+    await loadPluginWithHost(host, fake.port)
+    const event = { sessionID: "compact-1", system: [], messages: [{ role: "user", content: "what did we decide about k3s?" }] }
+    await host.hooks.compaction(event)
+    assert.equal(event.system.length, 1)
+    assert.match(event.system[0].text, /长期记忆/)
+  } finally {
+    fake.server.close()
+  }
+})
+
+test("tools: status and forget use the bound identity only", async () => {
+  const fake = await startFakeCognee()
+  const host = fakeHost({ identity: "xieyucheng" })
+  try {
+    await loadPluginWithHost(host, fake.port)
+    const status = host.tools.find((tool) => tool.name === "memory_status")
+    assert.ok(status)
+    const result = await status.execute({}, { sessionID: "tools-1" })
+    assert.match(result.content, /u_xieyucheng/)
+    assert.match(result.content, /outbox/)
+
+    const forget = host.tools.find((tool) => tool.name === "memory_forget")
+    assert.ok(forget)
+    await forget.execute({ dataId: "12345678-1234-1234-1234-123456789abc" }, { sessionID: "tools-1" })
+    assert.ok(fake.calls.some((call) => call.path === "/api/v1/forget" && call.who === "xieyucheng"))
+  } finally {
+    fake.server.close()
+  }
+})
+
+test("recall: every turn is recalled by default for different queries", async () => {
+  const fake = await startFakeCognee()
+  fake.seeds.set("xieyucheng", "xie prefers k3s")
+  const host = fakeHost({ identity: "xieyucheng" })
+  try {
+    await loadPluginWithHost(host, fake.port)
+    for (const query of ["first k3s question", "second different question"]) {
+      const event = { sessionID: "every-turn", system: [], messages: [{ role: "user", content: query }] }
+      await host.hooks.context(event)
+      assert.equal(event.system.length, 1)
+    }
+    assert.equal(fake.calls.filter((call) => call.path === "/api/v1/recall").length, 2)
   } finally {
     fake.server.close()
   }

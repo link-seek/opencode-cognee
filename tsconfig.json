@@ -12,8 +12,8 @@
     "allowImportingTsExtensions": true
   },
   "include": [
-    ".opencode/plugins/cognee/index.ts",
-    ".opencode/plugins/cognee/lib.ts",
+    ".opencode/plugins/cognee/**/*.ts",
+    "ports/**/*.ts",
     "tests/*.mjs"
   ]
 }
