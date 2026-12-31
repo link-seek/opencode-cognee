@@ -1,6 +1,6 @@
 {
   "name": "@linkseek/opencode-cognee",
-  "version": "0.6.0",
+  "version": "0.6.2",
   "description": "Cognee-backed long-term memory for coding harnesses: durable outbox, QA/trace capture, per-user EBAC, OpenCode adapter, DSH adapter port",
   "type": "module",
   "main": ".opencode/plugins/cognee/index.ts",
