@@ -382,6 +382,20 @@ export class CogneeClient {
     this.datasets.delete(safeDatasetName(this.identity, this.cfg.datasetPrefix))
   }
 
+  /** Delete the whole dataset bound to this client (operator/test cleanup). */
+  async deleteDataset(datasetId?: string): Promise<boolean> {
+    const id = datasetId ?? (await this.ensureDataset())
+    try {
+      const res = await this.request(`/api/v1/datasets/${id}`, { method: "DELETE" })
+      await res.text()
+      this.dropDataset()
+      return true
+    } catch (error) {
+      if (error instanceof CogneeError && error.status === 404) return false
+      throw error
+    }
+  }
+
   async ensureDataset(): Promise<string> {
     const name = safeDatasetName(this.identity, this.cfg.datasetPrefix)
     const cached = this.datasets.get(name)

@@ -66,6 +66,15 @@ function startFakeCognee() {
       return json(res, 200, { id, name, ownerId: who })
     }
 
+    const datasetMatch = /^\/api\/v1\/datasets\/([^/]+)$/.exec(url.pathname)
+    if (req.method === "DELETE" && datasetMatch) {
+      const ds = datasets.get(datasetMatch[1])
+      if (!ds) return json(res, 404, { detail: "NotFound" })
+      if (ds.owner !== who) return json(res, 403, { detail: "PermissionDeniedError" })
+      datasets.delete(datasetMatch[1])
+      return json(res, 200, { deleted: true })
+    }
+
     if (req.method === "POST" && url.pathname === "/api/v1/remember") {
       const text = body.toString()
       const datasetId = /name="datasetId"\r\n\r\n([^\r]+)/.exec(text)?.[1]
@@ -676,6 +685,26 @@ test("compaction: durable memory anchor is queued when recall succeeds", async (
     const anchor = fake.entries.find((item) => item.entry.origin_function === "opencode.compaction_anchor")
     assert.ok(anchor)
     assert.match(anchor.session, /^opencode_/)
+  } finally {
+    fake.server.close()
+  }
+})
+
+test("client: deleteDataset removes the bound dataset and refuses foreign ones", async () => {
+  const fake = await startFakeCognee()
+  try {
+    const cfg = cfgFor(fake.port, { COGNEE_CAPTURE_QA: "0", COGNEE_CAPTURE_TRACE: "0" })
+    const mine = new CogneeClient(cfg, "xieyucheng")
+    const id = await mine.ensureDataset()
+    assert.equal(fake.datasets.size, 1)
+    assert.equal(await mine.deleteDataset(id), true)
+    assert.equal(fake.datasets.size, 0)
+
+    // A second identity cannot delete a dataset owned by someone else.
+    const other = new CogneeClient(cfg, "yingxin")
+    const otherId = await other.ensureDataset()
+    const foreign = new CogneeClient(cfg, "xieyucheng")
+    await assert.rejects(() => foreign.deleteDataset(otherId), (error) => error.status === 403)
   } finally {
     fake.server.close()
   }
