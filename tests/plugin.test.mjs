@@ -646,3 +646,37 @@ test("recall: every turn is recalled by default for different queries", async ()
     fake.server.close()
   }
 })
+
+test("capture: prompt hook stores a redacted prompt trace", async () => {
+  const fake = await startFakeCognee()
+  const host = fakeHost({ identity: "xieyucheng" })
+  try {
+    await loadPluginWithHost(host, fake.port)
+    await host.hooks.prompt({ sessionID: "prompt-1", messageID: "message-1", prompt: { text: "remember api_key=super-secret" } })
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    const entry = fake.entries.find((item) => item.entry.origin_function === "opencode.user_prompt")
+    assert.ok(entry)
+    assert.match(entry.entry.method_params.input, /remember/)
+    assert.ok(!JSON.stringify(entry).includes("super-secret"))
+    assert.match(entry.session, /^opencode_/)
+  } finally {
+    fake.server.close()
+  }
+})
+
+test("compaction: durable memory anchor is queued when recall succeeds", async () => {
+  const fake = await startFakeCognee()
+  fake.seeds.set("xieyucheng", "xie prefers k3s")
+  const host = fakeHost({ identity: "xieyucheng" })
+  try {
+    await loadPluginWithHost(host, fake.port)
+    const event = { sessionID: "compact-anchor", system: [], messages: [{ role: "user", content: "k3s?" }] }
+    await host.hooks.compaction(event)
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    const anchor = fake.entries.find((item) => item.entry.origin_function === "opencode.compaction_anchor")
+    assert.ok(anchor)
+    assert.match(anchor.session, /^opencode_/)
+  } finally {
+    fake.server.close()
+  }
+})
