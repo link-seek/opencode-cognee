@@ -1,7 +1,7 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
 import { spawn, spawnSync } from "node:child_process"
-import { mkdtempSync, readFileSync, rmSync } from "node:fs"
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 
@@ -34,7 +34,7 @@ test("outbox: survives restart, deduplicates ids, and reconciles ambiguous write
     await queue.flush(async () => {
       calls++
     }, async () => true)
-    assert.deepEqual(queue.status(), { pending: 0, uncertain: 0, saved: 1 })
+    assert.deepEqual(queue.status(), { pending: 0, uncertain: 0, saved: 1, blocked: 0 })
   } finally {
     rmSync(root, { recursive: true, force: true })
   }
@@ -102,9 +102,50 @@ test("outbox: ack removes the item and records it as seen", async () => {
     const queue = new Outbox("ack", root)
     queue.enqueue("x", "s", { type: "qa", question: "q", answer: "a" })
     await queue.flush(async () => {}, async () => false)
-    assert.deepEqual(queue.status(), { pending: 0, uncertain: 0, saved: 1 })
+    assert.deepEqual(queue.status(), { pending: 0, uncertain: 0, saved: 1, blocked: 0 })
     queue.enqueue("x", "s", { type: "qa", question: "q", answer: "a" })
     assert.equal(queue.status().pending, 0)
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test("outbox: schemaVersion is added to legacy state", async () => {
+  const root = mkdtempSync(join(tmpdir(), "cognee-schema-"))
+  try {
+    const queue = new Outbox("schema", root)
+    queue.enqueue("x", "s", { type: "qa", question: "q", answer: "a" })
+    const state = JSON.parse(readFileSync(queue.file, "utf8"))
+    assert.equal(state.schemaVersion, 1)
+    assert.equal(state.identity, undefined)
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test("outbox: transient uncertain item eventually retries instead of blocking forever", async () => {
+  const root = mkdtempSync(join(tmpdir(), "cognee-transient-"))
+  try {
+    const queue = new Outbox("transient", root)
+    queue.enqueue("id", "s", { type: "qa", question: "q", answer: "a" })
+    let calls = 0
+    await assert.rejects(queue.flush(async () => {
+      calls++
+      throw new Error("connect ECONNREFUSED")
+    }, async () => false))
+    assert.equal(queue.status().uncertain, 1)
+
+    // Simulate the retry watcher reaching the item while the entry stays absent.
+    // At the attempt limit the item is resent instead of blocking forever.
+    for (let i = 0; i < 10 && queue.status().pending > 0; i++) {
+      const state = JSON.parse(readFileSync(queue.file, "utf8"))
+      if (!state.pending[0]) break
+      state.pending[0].nextAttemptAt = 0
+      writeFileSync(queue.file, JSON.stringify(state), { mode: 0o600 })
+      await queue.flush(async () => { calls++ }, async () => false).catch(() => {})
+    }
+    assert.equal(queue.status().pending, 0)
+    assert.equal(queue.status().saved, 1)
   } finally {
     rmSync(root, { recursive: true, force: true })
   }
