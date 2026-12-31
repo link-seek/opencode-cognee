@@ -1,0 +1,29 @@
+name: live-e2e
+
+# Live Cognee smoke test. Requires a CI-reachable Cognee endpoint and
+# COGNEE_TEST_USERS (identity -> {email,password}); skipped when absent.
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "30 2 * * *"
+
+jobs:
+  live:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: live smoke
+        env:
+          COGNEE_BASE_URL: ${{ vars.COGNEE_TEST_BASE_URL }}
+          COGNEE_USERS: ${{ secrets.COGNEE_TEST_USERS }}
+        run: |
+          set -euo pipefail
+          if [ -z "${COGNEE_BASE_URL:-}" ] || [ -z "${COGNEE_USERS:-}" ]; then
+            echo "SKIP: set vars.COGNEE_TEST_BASE_URL and secrets.COGNEE_TEST_USERS"
+            exit 0
+          fi
+          node tests/live/e2e.mjs
