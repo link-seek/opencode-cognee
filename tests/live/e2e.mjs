@@ -13,7 +13,12 @@ if (!base || (!broker && !users)) {
   console.log("SKIP: COGNEE_BASE_URL and broker/users credentials are required")
   process.exit(0)
 }
-const identity = process.env.COGNEE_TEST_IDENTITY || "xieyucheng"
+/* Identity must exist in COGNEE_USERS; prefer an explicit COGNEE_TEST_IDENTITY
+ * and otherwise use the first configured user so CI does not depend on a
+ * hard-coded production identity. */
+const identity = process.env.COGNEE_TEST_IDENTITY
+  || Object.keys(JSON.parse(process.env.COGNEE_USERS || "{}"))[0]
+  || "xieyucheng"
 const suffix = randomUUID().slice(0, 8)
 const cfg = loadConfig({
   ...process.env,
@@ -28,6 +33,14 @@ const client = new CogneeClient(cfg, identity)
 const session = cogneeSessionId("live", suffix)
 const marker = `live-e2e:${suffix}`
 const dataset = await client.ensureDataset()
-await client.entry(session, { type: "qa", question: marker, answer: "ok", context: marker })
-assert.equal(await client.hasEntry(session, marker), true)
-console.log(JSON.stringify({ status: "PASS", dataset, session, marker }))
+let status = "FAIL"
+try {
+  await client.entry(session, { type: "qa", question: marker, answer: "ok", context: marker })
+  assert.equal(await client.hasEntry(session, marker), true)
+  status = "PASS"
+} finally {
+  // Never leave live-smoke datasets behind in the test tenant.
+  const removed = await client.deleteDataset(dataset).catch(() => false)
+  console.log(JSON.stringify({ status, dataset, session, marker, cleanup: removed ? "deleted" : "failed" }))
+}
+if (status !== "PASS") process.exitCode = 1
