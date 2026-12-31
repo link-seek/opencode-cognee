@@ -28,7 +28,7 @@ import {
   type SessionMessage,
   type UserCredential,
 } from "./lib.ts"
-import { Outbox, type Entry, type OutboxStatus } from "./outbox.ts"
+import { Outbox, pendingOutboxIdentities, type Entry } from "./outbox.ts"
 import {
   buildCapturePolicy,
   capturePolicyFromEnv,
@@ -565,18 +565,35 @@ export class CogneeClient {
         RECALL_TIMEOUT_MS,
       )
       const payload = (await res.json()) as unknown
-      const items = Array.isArray(payload) ? payload : []
+      const candidate = (value: unknown): unknown[] => {
+        if (Array.isArray(value)) return value
+        if (value && typeof value === "object") {
+          const record = value as Record<string, unknown>
+          if (Array.isArray(record.results)) return record.results
+          if (Array.isArray(record.search_result)) return record.search_result
+          if (typeof record.search_result === "string") return [record.search_result]
+          if (typeof record.text === "string" || typeof record.answer === "string" || typeof record.context === "string") return [record]
+        }
+        return []
+      }
+      const items = candidate(payload)
       const out: RecallHit[] = []
-      for (const item of items as Array<Record<string, unknown>>) {
-        const text = [item.text, item.answer, item.context].find(
+      for (const item of items) {
+        if (typeof item === "string") {
+          if (item.trim()) out.push({ text: item.trim() })
+          continue
+        }
+        if (!item || typeof item !== "object") continue
+        const record = item as Record<string, unknown>
+        const text = [record.text, record.answer, record.context].find(
           (v): v is string => typeof v === "string" && Boolean(v.trim()),
         )
         if (!text) continue
         out.push({
           text: text.trim(),
-          dataset: typeof item.dataset_name === "string" ? item.dataset_name : undefined,
-          source: typeof item.source === "string" ? item.source : undefined,
-          dataId: typeof item.data_id === "string" ? item.data_id : typeof item.id === "string" ? item.id : undefined,
+          dataset: typeof record.dataset_name === "string" ? record.dataset_name : undefined,
+          source: typeof record.source === "string" ? record.source : undefined,
+          dataId: typeof record.data_id === "string" ? record.data_id : typeof record.id === "string" ? record.id : undefined,
         })
       }
       return out
@@ -618,6 +635,7 @@ const plugin: PluginNS.Plugin = {
     }
     const clients = new Map<string, CogneeClient>()
     const outboxes = new Map<string, Outbox>()
+    const knownIdentities = new Set<string>()
     const pumps = new Map<string, Promise<void>>()
     const identityCache = new Map<string, { value: string | null; at: number }>()
     const recallCache = new Map<string, { sig: string; text: string; identity: string }>()
@@ -685,8 +703,17 @@ const plugin: PluginNS.Plugin = {
       return sets
     }
 
-    const outboxFor = (identity: string) =>
-      new Outbox(`${cfg.baseUrl}|${identity}|${safeDatasetName(identity, cfg.datasetPrefix)}`, cfg.stateDir || undefined)
+    const outboxFor = (identity: string) => {
+      const key = `${cfg.baseUrl}|${identity}|${safeDatasetName(identity, cfg.datasetPrefix)}`
+      let outbox = outboxes.get(key)
+      if (!outbox) {
+        outbox = new Outbox(key, cfg.stateDir || undefined, identity)
+        outboxes.set(key, outbox)
+      }
+      return outbox
+    }
+
+    const canonicalSession = (sessionID: string) => cogneeSessionId("opencode", sessionID)
 
     const captureText = (value: unknown): string => {
       if (policy.redactError) return ""
@@ -733,8 +760,23 @@ const plugin: PluginNS.Plugin = {
       return run
     }
 
-    const enqueue = (identity: string, id: string, session: string, entry: Entry) => {
-      outboxFor(identity).enqueue(id, session, entry)
+    const enqueue = (identity: string, id: string, session: string, entry: Entry): boolean => {
+      knownIdentities.add(identity)
+      const added = outboxFor(identity).enqueue(id, session, entry)
+      if (added) void pump(identity)
+      return added
+    }
+
+    // Re-arm retries after a restart and while the user is idle. One timer for
+    // the whole plugin; Outbox's own nextAttemptAt prevents hammering.
+    const retryTimer = setInterval(() => {
+      for (const identity of knownIdentities) void pump(identity)
+    }, 30_000)
+    retryTimer.unref()
+
+    // Recover identities with persisted pending work that predates this process.
+    for (const identity of pendingOutboxIdentities(cfg.stateDir || undefined)) {
+      knownIdentities.add(identity)
       void pump(identity)
     }
 
@@ -782,8 +824,9 @@ const plugin: PluginNS.Plugin = {
           if (previous?.hash === newHash) return
           for (const pair of pairs) {
             if (pair.question.length + pair.answer.length < cfg.minTranscriptChars) continue
-            const id = hash(`${sessionID}:qa:${pair.question}:${pair.answer}`)
-            enqueue(identity, id, sessionID, {
+            if (pair.question.includes("长期记忆") || pair.question.includes("该用户的私有记忆")) continue
+            const id = hash(`${sessionID}:qa:${pair.id ?? pair.question}`)
+            enqueue(identity, id, canonicalSession(sessionID), {
               type: "qa",
               question: captureText(pair.question),
               answer: captureText(pair.answer),
@@ -799,7 +842,7 @@ const plugin: PluginNS.Plugin = {
             const last = lastImprove.get(sessionID) ?? 0
             if (Date.now() - last > 5 * 60_000) {
               lastImprove.set(sessionID, Date.now())
-              await clientFor(identity).improve(cogneeSessionId("opencode", sessionID)).catch((error) => {
+              await clientFor(identity).improve(canonicalSession(sessionID)).catch((error) => {
                 log(cfg, `improve skipped: ${String(error)}`)
               })
             }
@@ -823,7 +866,7 @@ const plugin: PluginNS.Plugin = {
         if (!identity) return
         const id = hash(`${input.sessionID}:tool:${input.id}`)
         const status = input.status === "completed" ? "success" : "error"
-        enqueue(identity, id, input.sessionID, {
+        enqueue(identity, id, canonicalSession(input.sessionID), {
           type: "trace",
           origin_function: input.tool,
           status,
@@ -909,7 +952,7 @@ const plugin: PluginNS.Plugin = {
           if (!text) return { content: "text is required" }
           const identity = await resolveIdentity(context.sessionID)
           if (!identity) return { content: "No memory identity is bound to this session." }
-          await clientFor(identity).remember(scrub(truncate(text, 1_500)), nodeSets())
+          await clientFor(identity).remember(captureText(text), nodeSets())
           return { content: "Stored." }
         },
       })

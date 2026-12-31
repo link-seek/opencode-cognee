@@ -393,6 +393,7 @@ test("plugin: idle capture writes only to the bound identity's dataset", async (
     assert.equal(fake.entries[0].owner, "yingxin")
     assert.match(fake.entries[0].entry.question, /k3s/)
     assert.equal(fake.entries[0].entry.type, "qa")
+    assert.match(fake.entries[0].session, /^opencode_/)
   } finally {
     fake.server.close()
   }

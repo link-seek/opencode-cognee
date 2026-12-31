@@ -93,16 +93,20 @@ interface TextPart {
  * Supports both the compact `{type, text, content}` shape used by OpenCode v2
  * tests and the `{role, parts}` shape used by native session messages.
  */
-export function extractQAPairs(messages: readonly unknown[], maxChars = 8000): Array<{ question: string; answer: string }> {
-  const normalized: Array<{ role: "user" | "assistant"; text: string }> = []
+export function extractQAPairs(messages: readonly unknown[], maxChars = 8000): Array<{ question: string; answer: string; id?: string }> {
+  const normalized: Array<{ role: "user" | "assistant"; text: string; id?: string }> = []
+  let ordinal = 0
   for (const raw of messages) {
     const m = raw as {
+      id?: string
+      messageID?: string
       type?: string
       role?: string
       text?: unknown
       content?: unknown
       parts?: unknown
     }
+    ordinal++
     const role = (m?.role ?? m?.type) === "assistant" ? "assistant" : (m?.role ?? m?.type) === "user" ? "user" : null
     if (!role) continue
     let text = ""
@@ -120,15 +124,16 @@ export function extractQAPairs(messages: readonly unknown[], maxChars = 8000): A
       }
     }
     if (!text.trim()) continue
-    normalized.push({ role, text: truncate(text.trim(), maxChars) })
+    const id = typeof m.id === "string" && m.id ? m.id : typeof m.messageID === "string" && m.messageID ? m.messageID : `ordinal-${ordinal}`
+    normalized.push({ role, text: truncate(text.trim(), maxChars), id })
   }
-  const pairs: Array<{ question: string; answer: string }> = []
-  let pending: string | null = null
+  const pairs: Array<{ question: string; answer: string; id?: string }> = []
+  let pending: { text: string; id?: string } | null = null
   for (const message of normalized) {
     if (message.role === "user") {
-      pending = message.text
+      pending = { text: message.text, id: message.id }
     } else if (pending) {
-      pairs.push({ question: pending, answer: message.text })
+      pairs.push({ question: pending.text, answer: message.text, id: pending.id })
       pending = null
     }
   }
