@@ -540,6 +540,28 @@ export class CogneeClient {
     })
   }
 
+  /** Register/heartbeat the Cognee agent session when the server supports it. */
+  async lifecycle(sessionId: string, remove = false): Promise<boolean> {
+    try {
+      await this.request(
+        `/api/v1/agents/${remove ? "unregister" : "register"}`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(remove
+            ? { agent_session_name: sessionId }
+            : { agent_session_name: sessionId, session_id: sessionId, dataset_names: [safeDatasetName(this.identity, this.cfg.datasetPrefix)], type: "opencode", source: "api", memory_mode: "hybrid" }),
+        },
+        5_000,
+        false,
+      )
+      return true
+    } catch (error) {
+      if (error instanceof CogneeError && (error.status === 404 || error.status === 405)) return false
+      throw error
+    }
+  }
+
   /** Best-effort reconciliation for an uncertain replay. */
   async hasEntry(sessionId: string, marker: string): Promise<boolean> {
     try {
@@ -821,6 +843,7 @@ const plugin: PluginNS.Plugin = {
         if (captureInflight.has(sessionID)) return
         captureInflight.add(sessionID)
         try {
+          void clientFor(identity).lifecycle(canonicalSession(sessionID)).catch(() => {})
           const messages = await ctx.session.context({ sessionID })
           const pairs = extractQAPairs(messages as SessionMessage[], cfg.maxCaptureChars)
           if (!pairs.length) return
@@ -867,6 +890,7 @@ const plugin: PluginNS.Plugin = {
         const text = String((input.prompt as { text?: unknown })?.text ?? "").trim()
         if (!text) return
         const id = hash(`${input.sessionID}:prompt:${input.messageID}`)
+        void clientFor(identity).lifecycle(canonicalSession(input.sessionID)).catch(() => {})
         enqueue(identity, id, canonicalSession(input.sessionID), {
           type: "trace",
           origin_function: "opencode.user_prompt",
