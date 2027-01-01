@@ -61,6 +61,18 @@ for (const name of readdirSync(coreDir)) {
 
 cpSync(join(root, "adapters", "dsh", "README.md"), join(out, "README.md"))
 
+// Declared as a DSH *bundle* so `dsh plugin add` mounts it as a profile layer
+// instead of leaving it as an inert dependency. The patch is what inserts the
+// plugin into the Cordis tree.
+writeFileSync(
+  join(out, "cordis.patch.yml"),
+  `# Applied by DSH as the @linkseek/dsh-cognee-memory bundle layer.\n` +
+    `- insert:\n` +
+    `    - id: cognee-memory\n` +
+    `      name: '@linkseek/dsh-cognee-memory'\n` +
+    `      config: {}\n`,
+)
+
 writeFileSync(
   join(out, "package.json"),
   JSON.stringify(
@@ -70,8 +82,10 @@ writeFileSync(
       description: "DSH (DeepSeek Harness) adapter for the shared Cognee memory core",
       type: "module",
       main: "adapters/dsh/index.js",
-      files: ["adapters", ".opencode", "README.md"],
+      files: ["adapters", ".opencode", "cordis.patch.yml", "README.md"],
       license: "MIT",
+      engines: { node: ">=24" },
+      dsh: { manifestVersion: 1, bundle: { patch: "./cordis.patch.yml" } },
       peerDependencies: { "@deepseek-ai/cordis": "~4.3.0" },
     },
     null,
