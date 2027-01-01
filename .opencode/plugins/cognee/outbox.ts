@@ -178,26 +178,34 @@ export class Outbox {
   }
 
   /**
-   * Re-drive pending items. `running` collapses concurrent callers. Items with a
-   * future nextAttemptAt are skipped until due; after MAX_ATTEMPTS an uncertain
-   * item is cleared and resent rather than blocking the queue forever.
+   * Re-drive pending items. `running` collapses concurrent callers.
+   *
+   * Items are attempted in queue order but a backed-off or unresolved item is
+   * skipped for this pass instead of stalling everything behind it: one poisoned
+   * entry used to block the whole transcript. Each pass attempts an item at most
+   * once, so immediate retries (`nextAttemptAt = 0`) cannot spin. Items still
+   * backed off when the pass ends are left for the retry watcher.
    */
   flush(send: (item: Pending) => Promise<void>, committed: (item: Pending) => Promise<boolean>): Promise<void> {
     if (this.running) return this.running
     this.running = (async () => {
+      const attempted = new Set<string>()
+      let failure: unknown
       for (;;) {
         const now = Date.now()
         const item = this.lock(() => {
           const state = this.read()
-          const next = state.pending[0]
+          const next = state.pending.find(
+            (candidate) => !attempted.has(candidate.id) && (candidate.uncertain || (candidate.nextAttemptAt ?? 0) <= now),
+          )
           if (!next) return undefined
-          if (!next.uncertain && (next.nextAttemptAt ?? 0) > now) return undefined
           const copy = { ...next }
           next.uncertain = true
           this.write(state)
           return copy
         })
-        if (!item) return
+        if (!item) break
+        attempted.add(item.id)
         if (item.uncertain) {
           if (await committed(item)) {
             this.ack(item)
@@ -206,7 +214,7 @@ export class Outbox {
           const attempts = (item.attempts ?? 0) + 1
           if (attempts < MAX_ATTEMPTS) {
             this.schedule(item, attempts, "uncertain: not committed")
-            return
+            continue
           }
           // Reconciliation never found the entry. After MAX_ATTEMPTS prefer a
           // possible duplicate over a permanently stuck queue.
@@ -226,6 +234,7 @@ export class Outbox {
         try {
           await send(item)
         } catch (error) {
+          failure = error
           const attempts = (item.attempts ?? 0) + 1
           const definite = definiteFailure(error)
           this.lock(() => {
@@ -239,10 +248,13 @@ export class Outbox {
               this.write(state)
             }
           })
-          throw error
+          continue
         }
         this.ack(item)
       }
+      // Surface the failure so callers can report degraded capture, but only
+      // after the rest of the queue got its chance.
+      if (failure !== undefined) throw failure
     })().finally(() => {
       this.running = undefined
     })

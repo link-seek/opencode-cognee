@@ -150,3 +150,29 @@ test("outbox: transient uncertain item eventually retries instead of blocking fo
     rmSync(root, { recursive: true, force: true })
   }
 })
+
+test("outbox: a poison entry no longer blocks the entries behind it", async () => {
+  const root = mkdtempSync(join(tmpdir(), "cognee-poison-"))
+  try {
+    const queue = new Outbox("poison", root)
+    queue.enqueue("bad", "s", { type: "qa", question: "q0", answer: "a0" })
+    queue.enqueue("good1", "s", { type: "qa", question: "q1", answer: "a1" })
+    queue.enqueue("good2", "s", { type: "qa", question: "q2", answer: "a2" })
+    const sent = []
+    await assert.rejects(
+      queue.flush(
+        async (item) => {
+          if (item.id === "bad") throw new Error("Cognee POST /api/v1/remember/entry -> 400")
+          sent.push(item.id)
+        },
+        async () => false,
+      ),
+    )
+    assert.deepEqual(sent, ["good1", "good2"])
+    assert.equal(queue.status().pending, 1)
+    assert.equal(queue.status().saved, 2)
+    assert.equal(queue.status().uncertain, 1)
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
