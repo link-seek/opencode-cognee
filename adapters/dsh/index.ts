@@ -13,7 +13,9 @@
  *   - tools: `ctx.tools.register()` with the same four memory tools
  *
  * Cordis plugin shape: `name`, `inject`, `apply(ctx)`. Node 24 type-strips
- * the shared .ts core, so no build step is required.
+ * the shared .ts core inside this repo, but refuses to strip types under
+ * `node_modules` — so the installable bundle is transpiled to plain JS by
+ * `scripts/build-dsh-bundle.mjs`.
  */
 import { CogneeClient, CogneeError, loadConfig } from "../../.opencode/plugins/cognee/index.ts"
 import {
@@ -49,7 +51,19 @@ type DshToolDefinition = {
   name: string
   description: string
   parameters: Record<string, unknown>
+  /** DSH requires every tool to declare how its result is rendered. */
+  output: {
+    schema: Record<string, unknown>
+    render: (args: Record<string, unknown>, value: unknown) => Array<{ type: "text"; text: string }>
+    presentationMeta?: (args: Record<string, unknown>, value: unknown) => unknown
+  }
   execute: (args: Record<string, unknown>, exec?: unknown) => Promise<unknown>
+}
+
+/** Every memory tool returns one canonical string; the registry renders it. */
+const textOutput = {
+  schema: { type: "string" },
+  render: (_args: Record<string, unknown>, value: unknown) => [{ type: "text" as const, text: String(value ?? "") }],
 }
 
 type DshAgent = {
@@ -296,7 +310,7 @@ export function apply(ctx: DshContext, options: AdapterOptions = {}) {
     await pump(identity)
   }
 
-  ctx.on("session/event", (session: DshSession | undefined, event: DshSessionEvent, agent?: DshAgent) => {
+  ctx.on("session/event", async (session: DshSession | undefined, event: DshSessionEvent, agent?: DshAgent) => {
     if (!usable || !cfg.capture) return
     const nativeId = sessionIdOf(session, agent?.sessionId ?? "")
     if (!nativeId) return
@@ -329,7 +343,7 @@ export function apply(ctx: DshContext, options: AdapterOptions = {}) {
       return
     }
     if (event.type === "turn/end") {
-      void flush(nativeId)
+      await flush(nativeId)
       if (cfg.improveOnIdle) {
         void clientFor(identity).improve(canonicalSession(nativeId)).catch((error) => {
           log(`improve failed: ${String(error)}`)
@@ -373,7 +387,7 @@ export function apply(ctx: DshContext, options: AdapterOptions = {}) {
 
   /* ------------------------------- tools ----------------------------- */
 
-  const toolResult = (text: string) => ({ content: [{ type: "text", text }] })
+  const toolResult = (text: string) => text
 
   const statusText = async () => {
     if (!usable || !identity) {
@@ -412,6 +426,7 @@ export function apply(ctx: DshContext, options: AdapterOptions = {}) {
         required: ["query"],
         additionalProperties: false,
       },
+      output: textOutput,
       async execute(args) {
         if (!usable || !identity) return toolResult("memory is disabled: no identity configured")
         const query = String(args.query ?? "").trim()
@@ -443,6 +458,7 @@ export function apply(ctx: DshContext, options: AdapterOptions = {}) {
         required: ["text"],
         additionalProperties: false,
       },
+      output: textOutput,
       async execute(args) {
         if (!usable || !identity) return toolResult("memory is disabled: no identity configured")
         const text = captureText(String(args.text ?? "")).trim()
@@ -462,6 +478,7 @@ export function apply(ctx: DshContext, options: AdapterOptions = {}) {
         required: ["dataId"],
         additionalProperties: false,
       },
+      output: textOutput,
       async execute(args) {
         if (!usable || !identity) return toolResult("memory is disabled: no identity configured")
         await clientFor(identity).forget(String(args.dataId ?? "").trim())
@@ -472,6 +489,7 @@ export function apply(ctx: DshContext, options: AdapterOptions = {}) {
       name: "memory_status",
       description: "Report the memory binding (identity, dataset), capture/recall flags and durable outbox counters.",
       parameters: { type: "object", properties: {}, additionalProperties: false },
+      output: textOutput,
       async execute() {
         return toolResult(await statusText())
       },

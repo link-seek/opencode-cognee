@@ -74,7 +74,7 @@ test("dsh: registers the four memory tools and reports status", async () => {
       "memory_status",
     ])
     const status = await ctx.registered.find((tool) => tool.name === "memory_status").execute({})
-    const parsed = JSON.parse(status.content[0].text)
+    const parsed = JSON.parse(status)
     assert.equal(parsed.identity, "xieyucheng")
     assert.equal(parsed.harness, "dsh")
   } finally {
@@ -151,7 +151,7 @@ test("dsh: no identity fails closed (no capture, no recall, explicit status)", a
     await new Promise((resolve) => setTimeout(resolve, 100))
     assert.equal(fake.entries.length, 0)
     assert.equal(injected.length, 0)
-    const status = JSON.parse((await ctx.registered.find((tool) => tool.name === "memory_status").execute({})).content[0].text)
+    const status = JSON.parse(await ctx.registered.find((tool) => tool.name === "memory_status").execute({}))
     assert.equal(status.enabled, false)
   } finally {
     fake.server.close()
