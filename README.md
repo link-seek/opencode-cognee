@@ -16,9 +16,13 @@ Architecture and the DSH extension boundary: [`docs/architecture.md`](docs/archi
 | `experimental.idle` | Extracts completed QA pairs, queues them, flushes the durable outbox, and asks Cognee to improve the session graph. |
 | tools | `memory_search`, `memory_remember`, `memory_forget`, `memory_status`; none accepts an identity/dataset argument. |
 
-All captures go through a durable local outbox (atomic write, PID lock,
-idempotency, uncertain-replay reconciliation). Capture fails closed; recall
-fails open. Identity is fail-closed and never read from prompt text.
+All captures go through a durable local outbox (atomic write, owner-token lock
+with stale reclaim, idempotency, uncertain-replay reconciliation). Capture is
+best-effort: every capture path is fail-open, because a `prompt` hook that throws
+is flattened by OpenCode into an empty HTTP 500 with no visible reason
+([opencode#55212](https://github.com/anomalyco/opencode/issues/55212)), which
+takes the whole agent offline. Recall fails open. Identity is fail-closed and
+never read from prompt text.
 
 Identity is resolved from the session instruction entry `auth.user_id` (written by the
 trusted gateway through `PUT /api/experimental/session/{id}/instructions/entries/auth.user_id`).
@@ -75,7 +79,8 @@ COGNEE_USERS='{"xieyucheng":{"email":"xieyucheng@link-seek.dev","password":"..."
 | `COGNEE_CAPTURE_TOOLS` / `COGNEE_CAPTURE_DENY_TOOLS` | `*` / empty | Tool allow/deny patterns (glob or `Tool(prefix:*)`). |
 | `COGNEE_CAPTURE_DENY_PATHS` | built-in secret paths | Extra sensitive path globs. |
 | `COGNEE_CAPTURE_REDACT` | `true` | Recursive redaction before truncation; a bad pattern disables capture (fail-closed). |
-| `COGNEE_STATE_DIR` | `~/.local/share/opencode/cognee` | Durable outbox directory (inside the OpenCode data PVC). |
+| `COGNEE_STATE_DIR` | `~/.local/share/opencode/cognee` | Outbox directory. Prefer a node-local path: on NFS the journal lock can be left behind by a killed process (the client silly-renames an unlinked-but-open `pid` file, so `rmdir` reports `ENOTEMPTY`). The lock reclaims such leftovers, but local disk avoids the failure mode entirely. |
+| `COGNEE_OUTBOX_LOCK_TTL_MS` | `30000` | Reclaim budget for a journal lock still held by a *live* foreign process. Our own interrupted section reclaims after 2s, an ownerless directory after 10s, so this only bounds a hung foreign holder. |
 | `COGNEE_SEARCH_TYPE` | `CHUNKS` | Cognee recall search type (e.g. `GRAPH_COMPLETION`). |
 | `COGNEE_COMPACTION_RECALL` | `true` | Inject memory before context compaction. |
 | `COGNEE_IMPROVE_ON_IDLE` | `true` | Run Cognee improve after a clean idle flush (5-minute per-session cooldown). |
@@ -157,6 +162,8 @@ Tests cover:
 - Recall defaults to every request, `CHUNKS`; `COGNEE_SEARCH_TYPE=GRAPH_COMPLETION` is available for graph answers (slower).
 - QA/trace capture needs no model call; `improve` runs on idle after the outbox is clean.
 - The outbox is single-writer per `baseUrl + identity + dataset`; do not run two writers with the same state dir on the same volume.
+- The journal lock records `{pid, start}` (`/proc/self/stat` starttime) and reclaims dead, pid-reused (always pid 1 in a container), ownerless or aged locks; release never throws. Journal problems degrade capture instead of failing a turn.
+- Keep `$HOME`/`opencode.db` off network/parallel filesystems where you can: upstream reports NFS boot-time event-loop blocks and SQLite lock storms ([opencode#76364](https://github.com/anomalyco/opencode/issues/76364), [opencode#56282](https://github.com/anomalyco/opencode/issues/56282)).
 - Cognee must be the only writer to its data directory. Run the REST API as the sole writer and put the MCP server in API-proxy mode (`--api-url`) if both are needed.
 
 

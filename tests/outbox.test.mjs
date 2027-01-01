@@ -1,7 +1,7 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
 import { spawn, spawnSync } from "node:child_process"
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 
@@ -172,6 +172,117 @@ test("outbox: a poison entry no longer blocks the entries behind it", async () =
     assert.equal(queue.status().pending, 1)
     assert.equal(queue.status().saved, 2)
     assert.equal(queue.status().uncertain, 1)
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+/**
+ * Regression tests for the lock that bricked prompts in production: a stale
+ * journal lock must never outlive the process that created it, and an unusable
+ * state directory must degrade capture instead of throwing into a hook.
+ */
+const lockPath = (queue) => queue.file + ".lock"
+
+function writeLock(queue, payload, ageMs = 0) {
+  mkdirSync(lockPath(queue), { mode: 0o700 })
+  writeFileSync(join(lockPath(queue), "pid"), typeof payload === "string" ? payload : JSON.stringify(payload))
+  if (ageMs > 0) {
+    const when = new Date(Date.now() - ageMs)
+    utimesSync(lockPath(queue), when, when)
+  }
+}
+
+test("outbox: reclaims a lock left behind by a dead process", () => {
+  const root = mkdtempSync(join(tmpdir(), "cognee-dead-"))
+  try {
+    const queue = new Outbox("dead", root)
+    writeLock(queue, "999999")
+    assert.equal(queue.enqueue("a", "s", { type: "qa" }), true)
+    assert.equal(queue.status().pending, 1)
+    assert.ok(!existsSync(lockPath(queue)))
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test("outbox: reclaims a lock whose pid was reused by a restarted process", () => {
+  const root = mkdtempSync(join(tmpdir(), "cognee-reuse-"))
+  try {
+    const queue = new Outbox("reuse", root)
+    // Containers always restart as pid 1, so the leftover record points at a
+    // pid that is "alive" again while belonging to a different process.
+    writeLock(queue, { pid: process.pid, start: "start:previous-life" })
+    assert.equal(queue.enqueue("a", "s", { type: "qa" }), true)
+    assert.equal(queue.status().pending, 1)
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test("outbox: reclaims our own lock when the section was interrupted by a kill", () => {
+  const root = mkdtempSync(join(tmpdir(), "cognee-self-"))
+  try {
+    const queue = new Outbox("self", root)
+    writeLock(queue, { pid: process.pid, start: queue.token }, 5_000)
+    assert.equal(queue.enqueue("a", "s", { type: "qa" }), true)
+    assert.equal(queue.status().pending, 1)
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test("outbox: a lock directory without an owner record self-heals after the TTL", () => {
+  const root = mkdtempSync(join(tmpdir(), "cognee-noowner-"))
+  try {
+    const queue = new Outbox("noowner", root)
+    writeLock(queue, "")
+    assert.throws(() => queue.enqueue("a", "s", { type: "qa" }), /outbox busy/)
+    const when = new Date(Date.now() - 11_000)
+    utimesSync(lockPath(queue), when, when)
+    assert.equal(queue.enqueue("b", "s", { type: "qa" }), true)
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test("outbox: a live foreign owner still reports busy, and the background pump skips instead of throwing", async () => {
+  const root = mkdtempSync(join(tmpdir(), "cognee-foreign-"))
+  const url = new URL("../.opencode/plugins/cognee/outbox.ts", import.meta.url).href
+  const child = spawn(process.execPath, ["--input-type=module", "-e", `
+    import {mkdirSync,writeFileSync} from 'node:fs';
+    import {Outbox} from ${JSON.stringify(url)};
+    const q = new Outbox('foreign', ${JSON.stringify(root)});
+    mkdirSync(q.file + '.lock');
+    writeFileSync(q.file + '.lock/pid', JSON.stringify({pid: process.pid, start: 'start:child'}));
+    setTimeout(() => {}, 4000);
+  `], { stdio: "ignore" })
+  try {
+    const queue = new Outbox("foreign", root)
+    const lock = lockPath(queue)
+    const deadline = Date.now() + 2_000
+    while (!existsSync(join(lock, "pid")) && Date.now() < deadline) {
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5)
+    }
+    assert.throws(() => queue.enqueue("a", "s", { type: "qa" }), /outbox busy/)
+    await queue.flush(async () => {}, async () => false)
+    assert.equal(queue.status().pending, 0)
+  } finally {
+    child.kill("SIGKILL")
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test("outbox: an unusable state directory degrades capture instead of throwing", async () => {
+  const root = mkdtempSync(join(tmpdir(), "cognee-unusable-"))
+  try {
+    const blocker = join(root, "state-dir-is-a-file")
+    writeFileSync(blocker, "x")
+    const queue = new Outbox("unusable", blocker)
+    assert.equal(queue.unavailable, true)
+    assert.deepEqual(queue.status(), { pending: 0, uncertain: 0, saved: 0, blocked: 0 })
+    assert.throws(() => queue.enqueue("a", "s", { type: "qa" }), /outbox unavailable/)
+    await queue.flush(async () => {}, async () => false)
   } finally {
     rmSync(root, { recursive: true, force: true })
   }

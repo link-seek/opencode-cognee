@@ -800,10 +800,27 @@ const plugin: PluginNS.Plugin = {
       return run
     }
 
+    // Capture is best-effort. An outbox problem (busy lock, read-only state
+    // directory, full disk) must degrade memory capture, never fail the caller's
+    // turn: a throwing capture hook used to turn every prompt into a 500.
+    const captureWarnAt = new Map<string, number>()
+    const warnCapture = (identity: string, error: unknown): void => {
+      const now = Date.now()
+      if (now - (captureWarnAt.get(identity) ?? 0) < 60_000) return
+      captureWarnAt.set(identity, now)
+      log(cfg, `capture skipped (outbox degraded): ${String(error)}`)
+    }
+
     const enqueue = (identity: string, id: string, session: string, entry: Entry): boolean => {
       knownIdentities.add(identity)
-      const added = outboxFor(identity).enqueue(id, session, entry)
-      if (added) void pump(identity)
+      let added = false
+      try {
+        added = outboxFor(identity).enqueue(id, session, entry)
+        if (added) void pump(identity)
+      } catch (error) {
+        warnCapture(identity, error)
+        return false
+      }
       return added
     }
 
@@ -899,21 +916,26 @@ const plugin: PluginNS.Plugin = {
 
     if (cfg.capturePrompt) {
       await ctx.session.hook("prompt", async (input) => {
-        const identity = await resolveIdentity(input.sessionID)
-        if (!identity) return
-        const text = String((input.prompt as { text?: unknown })?.text ?? "").trim()
-        if (!text) return
-        const id = hash(`${input.sessionID}:prompt:${input.messageID}`)
-        void clientFor(identity).lifecycle(canonicalSession(input.sessionID)).catch(() => {})
-        enqueue(identity, id, canonicalSession(input.sessionID), {
-          type: "trace",
-          origin_function: "opencode.user_prompt",
-          status: "success",
-          generate_feedback_with_llm: false,
-          method_params: { cognee_capture_id: id, input: captureText(text) },
-          method_return_value: "",
-          node_set: nodeSets(),
-        } satisfies Entry)
+        try {
+          const identity = await resolveIdentity(input.sessionID)
+          if (!identity) return
+          const text = String((input.prompt as { text?: unknown })?.text ?? "").trim()
+          if (!text) return
+          const id = hash(`${input.sessionID}:prompt:${input.messageID}`)
+          void clientFor(identity).lifecycle(canonicalSession(input.sessionID)).catch(() => {})
+          enqueue(identity, id, canonicalSession(input.sessionID), {
+            type: "trace",
+            origin_function: "opencode.user_prompt",
+            status: "success",
+            generate_feedback_with_llm: false,
+            method_params: { cognee_capture_id: id, input: captureText(text) },
+            method_return_value: "",
+            node_set: nodeSets(),
+          } satisfies Entry)
+        } catch (error) {
+          // Never let prompt capture abort the turn (see captureWarnAt above).
+          log(cfg, `prompt capture skipped: ${String(error)}`)
+        }
       })
     }
 
@@ -1072,6 +1094,7 @@ const plugin: PluginNS.Plugin = {
               compactionRecall: cfg.compactionRecall,
               project: currentProject(),
               outbox: status,
+              outboxUnavailable: outboxFor(identity).unavailable,
             }),
           }
         },

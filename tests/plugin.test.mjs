@@ -2,6 +2,7 @@ import { test } from "node:test"
 import assert from "node:assert/strict"
 import { createServer } from "node:http"
 import { randomUUID } from "node:crypto"
+import { mkdirSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 
@@ -197,7 +198,7 @@ function fakeHost({ identity, users, model = { providerID: "p", id: "m" } } = {}
   return host
 }
 
-async function loadPluginWithHost(host, port) {
+async function loadPluginWithHost(host, port, extraEnv = {}) {
   // setup() reads env once; tests must not inherit the host pod's real COGNEE_* config.
   const prev = { ...process.env }
   for (const key of Object.keys(process.env)) if (key.startsWith("COGNEE_")) delete process.env[key]
@@ -215,6 +216,7 @@ async function loadPluginWithHost(host, port) {
     COGNEE_MIN_TRANSCRIPT_CHARS: "10",
     COGNEE_STATE_DIR: stateDir,
     COGNEE_IMPROVE_ON_IDLE: "0",
+    ...extraEnv,
   })
   try {
     await mod.default.setup(host.ctx)
@@ -577,5 +579,25 @@ test("client: deleteDataset removes the bound dataset and refuses foreign ones",
     await assert.rejects(() => foreign.deleteDataset(otherId), (error) => error.status === 403)
   } finally {
     fake.server.close()
+  }
+})
+
+test("plugin: an unusable outbox state dir degrades capture instead of failing the prompt", async () => {
+  const fake = await startFakeCognee()
+  const host = fakeHost({ identity: "xieyucheng" })
+  const root = join(tmpdir(), `cognee-bad-${randomUUID()}`)
+  mkdirSync(root, { recursive: true })
+  const blocker = join(root, "state-dir-is-a-file")
+  writeFileSync(blocker, "x")
+  try {
+    await loadPluginWithHost(host, fake.port, { COGNEE_STATE_DIR: blocker })
+    // This is the hook that used to abort every prompt with HTTP 500 when the
+    // outbox journal was unusable.
+    await host.hooks.prompt({ sessionID: "s-bad", messageID: "m-bad", prompt: { text: "hello" } })
+    // Capture is skipped, the turn survives.
+    assert.equal(fake.entries.length, 0)
+  } finally {
+    fake.server.close()
+    rmSync(root, { recursive: true, force: true })
   }
 })
