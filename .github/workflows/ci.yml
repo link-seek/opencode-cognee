@@ -20,4 +20,7 @@ jobs:
       - name: DSH bundle smoke
         run: |
           npm run bundle:dsh
-          node -e "import('./dist/dsh-plugin/adapters/dsh/index.ts').then((m) => { if (typeof m.apply !== 'function') throw new Error('missing apply'); console.log('dsh bundle ok') })"
+          node -e "import('./dist/dsh-plugin/adapters/dsh/index.js').then((m) => { if (typeof m.apply !== 'function') throw new Error('missing apply'); console.log('dsh bundle ok') })"
+          # The bundle must be plain JS: Node refuses to type-strip under node_modules.
+          ! find dist/dsh-plugin -name '*.ts' | grep -q .
+          ! grep -rq "\.ts\"" dist/dsh-plugin --include='*.js'
