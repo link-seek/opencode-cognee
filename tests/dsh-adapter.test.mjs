@@ -157,3 +157,30 @@ test("dsh: no identity fails closed (no capture, no recall, explicit status)", a
     fake.server.close()
   }
 })
+
+test("dsh: an injected memory block never drives another recall", async () => {
+  const fake = await startFakeCognee()
+  fake.seeds.set("xieyucheng", "xie prefers k3s over k8s upstream")
+  try {
+    const ctx = fakeCtx()
+    const injected = []
+    const agent = { sessionId: "s5", inject: (input) => injected.push(input) }
+    apply(ctx, { env: dshEnv(fake.port) })
+    await ctx.fire(
+      "agent/pre-step",
+      { agent, messages: [rawUser("which distro?", "m1")], turn: 1, step: 1 },
+      async () => "enter",
+    )
+    assert.equal(injected.length, 1)
+    // DSH delivers the injected block as the next user message; recalling on it
+    // would reinject the same memory forever.
+    await ctx.fire(
+      "agent/pre-step",
+      { agent, messages: [rawUser(injected[0].content[0].text, "m2", "cognee-memory")], turn: 2, step: 1 },
+      async () => "enter",
+    )
+    assert.equal(injected.length, 1)
+  } finally {
+    fake.server.close()
+  }
+})

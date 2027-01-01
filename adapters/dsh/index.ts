@@ -125,7 +125,8 @@ export const inject = ["tools"]
 export function apply(ctx: DshContext, options: AdapterOptions = {}) {
   const env = options.env ?? process.env
   const cfg = loadConfig(env)
-  const log = options.log ?? ((message: string) => console.log(`[cognee-dsh] ${message}`))
+  // stderr, never stdout: DSH `--json` streams its own protocol on stdout.
+  const log = options.log ?? ((message: string) => console.error(`[cognee-dsh] ${message}`))
 
   if (cfg.brokerUrl && Object.keys(cfg.users).length > 0) {
     log("COGNEE_USERS is set but ignored in broker mode; keep passwords only in the broker Secret")
@@ -369,6 +370,9 @@ export function apply(ctx: DshContext, options: AdapterOptions = {}) {
   ctx.on("agent/pre-step", async (payload: { agent?: DshAgent; messages?: DshUserMessage[] }, next: () => Promise<unknown>) => {
     if (!usable || !cfg.recall) return next()
     const lastUser = [...(payload.messages ?? [])].reverse().find((message) => messageText(message))
+    // An injected memory block arrives as a new user message; recalling on it
+    // would reinject and loop forever, so it never drives a recall.
+    if (!lastUser || isInjectedMemory(lastUser)) return next()
     const query = messageText(lastUser).trim()
     if (!query) return next()
     const nativeId = String(payload.agent?.sessionId ?? "")
