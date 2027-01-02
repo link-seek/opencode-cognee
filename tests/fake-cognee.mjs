@@ -23,6 +23,8 @@ export function startFakeCognee() {
   const entries = [] // {owner, session, entry}
   const calls = []
   const seeds = new Map() // owner -> text inserted into the first dataset created
+  // 故障注入：下一次「带 node_set 的 entry」返回 409（模拟 pin 冲突），之后恢复正常。
+  let rejectTaggedEntriesOnce = false
 
   const server = createServer(async (req, res) => {
     const url = new URL(req.url, "http://x")
@@ -84,6 +86,14 @@ export function startFakeCognee() {
       const payload = JSON.parse(body.toString() || "{}")
       const ds = datasets.get(payload.dataset_id)
       if (!ds || ds.owner !== who) return json(res, 403, { detail: "PermissionDeniedError" })
+      // 可选故障注入：模拟「该会话已 pin 了另一个 node_set」，用于验证客户端 409 回退。
+      const tagged = Array.isArray(payload.entry?.node_set) && payload.entry.node_set.length > 0
+      if (tagged && rejectTaggedEntriesOnce) {
+        rejectTaggedEntriesOnce = false
+        return json(res, 409, {
+          detail: "SessionNodeSetConflictError: A session's node_set cannot change once pinned",
+        })
+      }
       entries.push({ owner: who, session: payload.session_id, entry: payload.entry })
       return json(res, 200, { status: "session_stored", entry_id: randomUUID() })
     }
@@ -121,7 +131,20 @@ export function startFakeCognee() {
 
   return new Promise((resolve) => {
     server.listen(0, "127.0.0.1", () => {
-      resolve({ server, port: server.address().port, calls, datasets, memories, entries, seeds, tokens })
+      resolve({
+        server,
+        port: server.address().port,
+        calls,
+        datasets,
+        memories,
+        entries,
+        seeds,
+        tokens,
+        /** 让下一次「带 node_set」的 /remember/entry 返回 409（模拟 pin 冲突）。 */
+        rejectNextTaggedEntry() {
+          rejectTaggedEntriesOnce = true
+        },
+      })
     })
   })
 }

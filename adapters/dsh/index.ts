@@ -189,8 +189,10 @@ export function apply(ctx: DshContext, options: AdapterOptions = {}) {
     return truncate(text, cfg.maxCaptureChars)
   }
 
+  // node_set 是会话级不可变分区键（cognee 首次带 tag 写入即 pin，之后不同集合 → 409）。
+  // 不要放 `date:<today>` 这类每天会变的 tag：跨零点的会话会永久 409。
   const nodeSets = () => {
-    const sets = ["episode", `date:${new Date().toISOString().slice(0, 10)}`]
+    const sets = ["episode"]
     if (cfg.project) sets.push(`project:${cfg.project}`)
     return sets
   }
