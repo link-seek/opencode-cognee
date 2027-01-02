@@ -1,8 +1,8 @@
-# opencode-cognee
+# cognee-memory
 
-Cognee-backed long-term memory for coding harnesses. OpenCode v2 is the first
-adapter; DSH has a port only until its adapter is implemented. Per-user dataset
-isolation is enforced by Cognee EBAC, not by application-side filtering.
+Cognee-backed long-term memory for coding harnesses. One shared core with two
+thin host adapters: OpenCode v2 and DSH (`@linkseek/dsh-cognee-memory`). Per-user
+dataset isolation is enforced by Cognee EBAC, not by application-side filtering.
 
 Architecture and the DSH extension boundary: [`docs/architecture.md`](docs/architecture.md).
 
@@ -88,6 +88,7 @@ COGNEE_USERS='{"xieyucheng":{"email":"xieyucheng@link-seek.dev","password":"..."
 | `COGNEE_RECALL_TOP_K` | `8` | Chunks per recall. |
 | `COGNEE_RECALL_EVERY_TURN` | `true` | Recall on every request; set `0` for first-turn + memory-intent only. |
 | `COGNEE_IDLE_DEBOUNCE_MS` | `120000` | Minimum gap between captures in one session. |
+| `COGNEE_IDLE_SETTLE_MS` | `300000` | DSH only: how long the agent must stay idle (and job-free) before a round is captured. |
 | `COGNEE_MIN_TRANSCRIPT_CHARS` | `20` | Skip QA pairs shorter than this. |
 | `COGNEE_MAX_CAPTURE_CHARS` | `8000` | Per-field capture budget. |
 | `COGNEE_TIMEOUT_MS` | `15000` | Per-request timeout (remember/add uses 150s, recall 20s). |

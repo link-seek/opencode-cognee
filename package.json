@@ -1,7 +1,7 @@
 {
-  "name": "@linkseek/opencode-cognee",
-  "version": "0.6.2",
-  "description": "Cognee-backed long-term memory for coding harnesses: durable outbox, QA/trace capture, per-user EBAC, OpenCode adapter, DSH adapter port",
+  "name": "@linkseek/cognee-memory",
+  "version": "0.6.5",
+  "description": "Cognee-backed long-term memory for coding harnesses: durable outbox, QA/trace capture, per-user EBAC, OpenCode and DSH adapters over one shared core",
   "type": "module",
   "main": ".opencode/plugins/cognee/index.ts",
   "files": [
@@ -35,7 +35,7 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/link-seek/opencode-cognee.git"
+    "url": "git+https://github.com/link-seek/cognee-memory.git"
   },
   "publishConfig": {
     "access": "public"

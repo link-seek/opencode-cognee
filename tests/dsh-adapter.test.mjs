@@ -51,6 +51,7 @@ function dshEnv(port, extra = {}) {
     COGNEE_STATE_DIR: mkdtempSync(join(tmpdir(), "cognee-dsh-")),
     COGNEE_DEBUG: "0",
     COGNEE_MIN_TRANSCRIPT_CHARS: "0",
+    COGNEE_IDLE_SETTLE_MS: "1",
     COGNEE_CAPTURE_QA: "1",
     COGNEE_CAPTURE_TRACE: "1",
     ...extra,
@@ -180,6 +181,150 @@ test("dsh: an injected memory block never drives another recall", async () => {
       async () => "enter",
     )
     assert.equal(injected.length, 1)
+  } finally {
+    fake.server.close()
+  }
+})
+
+test("dsh: capture waits for background jobs to settle (quiescent only)", async () => {
+  const fake = await startFakeCognee()
+  try {
+    const ctx = fakeCtx()
+    apply(ctx, { env: dshEnv(fake.port, { COGNEE_IDLE_DEBOUNCE_MS: "1", COGNEE_IMPROVE_ON_IDLE: "0" }) })
+    await ctx.fire("session/event", { id: "s-job" }, user("remember api_key=super-secret"))
+    await ctx.fire("session/event", { id: "s-job" }, assistant("acknowledged"))
+    await ctx.fire("session/event", { id: "s-job" }, { type: "job/registered", data: { jobId: "j1" } })
+    await ctx.fire("session/event", { id: "s-job" }, { type: "turn/end", data: { turn: 1 } })
+    await ctx.fire("agent/status", { agent: { session: { id: "s-job" } }, status: "idle" })
+    await new Promise((resolve) => setTimeout(resolve, 120))
+    assert.equal(fake.entries.length, 0, "a pending background job keeps the round non-quiescent")
+    await ctx.fire("session/event", { id: "s-job" }, { type: "job/settled", data: { jobId: "j1" } })
+    await new Promise((resolve) => setTimeout(resolve, 150))
+    const qa = fake.entries.filter((item) => item.entry.type === "qa")
+    assert.equal(qa.length, 1)
+    assert.ok(!JSON.stringify(qa[0]).includes("super-secret"))
+  } finally {
+    fake.server.close()
+  }
+})
+
+test("dsh: idle status captures one QA round without a turn/end", async () => {
+  const fake = await startFakeCognee()
+  try {
+    const ctx = fakeCtx()
+    apply(ctx, { env: dshEnv(fake.port, { COGNEE_IDLE_DEBOUNCE_MS: "1", COGNEE_IMPROVE_ON_IDLE: "0" }) })
+    await ctx.fire("session/event", { id: "s-idle" }, user("what did we decide?"))
+    await ctx.fire("session/event", { id: "s-idle" }, assistant("we chose k3s"))
+    await ctx.fire("agent/status", { agent: { session: { id: "s-idle" } }, status: "running" })
+    await ctx.fire("agent/status", { agent: { session: { id: "s-idle" } }, status: "idle" })
+    await new Promise((resolve) => setTimeout(resolve, 150))
+    assert.equal(fake.entries.filter((item) => item.entry.type === "qa").length, 1)
+  } finally {
+    fake.server.close()
+  }
+})
+
+test("dsh: idle debounce collapses rapid turns; the next idle captures them", async () => {
+  const fake = await startFakeCognee()
+  try {
+    const ctx = fakeCtx()
+    apply(ctx, { env: dshEnv(fake.port, { COGNEE_IDLE_DEBOUNCE_MS: "300", COGNEE_IMPROVE_ON_IDLE: "0" }) })
+    await ctx.fire("session/event", { id: "s-deb" }, user("first question"))
+    await ctx.fire("session/event", { id: "s-deb" }, assistant("first answer"))
+    await ctx.fire("agent/status", { agent: { session: { id: "s-deb" } }, status: "idle" })
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    assert.equal(fake.entries.filter((item) => item.entry.type === "qa").length, 1, "first round captured")
+    await ctx.fire("session/event", { id: "s-deb" }, user("follow-up question", "m2"))
+    await ctx.fire("session/event", { id: "s-deb" }, assistant("follow-up answer"))
+    await ctx.fire("agent/status", { agent: { session: { id: "s-deb" } }, status: "idle" })
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    assert.equal(fake.entries.filter((item) => item.entry.type === "qa").length, 1, "debounced within 300ms")
+    await new Promise((resolve) => setTimeout(resolve, 350))
+    await ctx.fire("agent/status", { agent: { session: { id: "s-deb" } }, status: "idle" })
+    await new Promise((resolve) => setTimeout(resolve, 150))
+    assert.equal(fake.entries.filter((item) => item.entry.type === "qa").length, 2, "next idle captures the buffered follow-up")
+  } finally {
+    fake.server.close()
+  }
+})
+
+test("dsh: per-tool traces are opt-in (COGNEE_CAPTURE_TRACE=0 queues nothing)", async () => {
+  const fake = await startFakeCognee()
+  try {
+    const ctx = fakeCtx()
+    apply(ctx, { env: dshEnv(fake.port, { COGNEE_CAPTURE_TRACE: "0" }) })
+    await ctx.fire("session/event", { id: "s-tr" }, { type: "tool/call", data: { callId: "c1", name: "Bash", arguments: "{}" } })
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    assert.equal(fake.entries.filter((item) => item.entry.type === "trace").length, 0)
+  } finally {
+    fake.server.close()
+  }
+})
+
+test("dsh: improve runs after a clean idle capture, then cools down", async () => {
+  const fake = await startFakeCognee()
+  try {
+    const ctx = fakeCtx()
+    apply(ctx, { env: dshEnv(fake.port, { COGNEE_IDLE_DEBOUNCE_MS: "1", COGNEE_IMPROVE_ON_IDLE: "1" }) })
+    const improveCalls = () => fake.calls.filter((call) => call.path === "/api/v1/improve").length
+    await ctx.fire("session/event", { id: "s-imp" }, user("first question"))
+    await ctx.fire("session/event", { id: "s-imp" }, assistant("first answer"))
+    await ctx.fire("agent/status", { agent: { session: { id: "s-imp" } }, status: "idle" })
+    await new Promise((resolve) => setTimeout(resolve, 150))
+    assert.equal(fake.entries.filter((item) => item.entry.type === "qa").length, 1)
+    assert.equal(improveCalls(), 1)
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    await ctx.fire("session/event", { id: "s-imp" }, user("second question", "m2"))
+    await ctx.fire("session/event", { id: "s-imp" }, assistant("second answer"))
+    await ctx.fire("agent/status", { agent: { session: { id: "s-imp" } }, status: "idle" })
+    await new Promise((resolve) => setTimeout(resolve, 150))
+    assert.equal(fake.entries.filter((item) => item.entry.type === "qa").length, 2)
+    assert.equal(improveCalls(), 1, "5-minute cooldown suppresses a second improve")
+  } finally {
+    fake.server.close()
+  }
+})
+
+test("dsh: injected context and notices never replace the real user question", async () => {
+  const fake = await startFakeCognee()
+  try {
+    const ctx = fakeCtx()
+    apply(ctx, { env: dshEnv(fake.port, { COGNEE_IDLE_DEBOUNCE_MS: "1", COGNEE_IMPROVE_ON_IDLE: "0" }) })
+    await ctx.fire("session/event", { id: "s-ctx" }, user("what did we decide about k3s?", "m1", "user"))
+    await ctx.fire("session/event", { id: "s-ctx" }, user("<system-reminder>\nTime sampled while preparing turn 1, step 1", "m2", "time-context"))
+    await ctx.fire("session/event", { id: "s-ctx" }, user("background job j1 finished", "m3", "tool-jobs"))
+    await ctx.fire("session/event", { id: "s-ctx" }, assistant("we chose k3s with Flux"))
+    await ctx.fire("agent/status", { agent: { session: { id: "s-ctx" } }, status: "idle" })
+    await new Promise((resolve) => setTimeout(resolve, 150))
+    const qa = fake.entries.filter((item) => item.entry.type === "qa")
+    assert.equal(qa.length, 1)
+    assert.match(qa[0].entry.question, /what did we decide about k3s/)
+    assert.match(qa[0].entry.answer, /we chose k3s/)
+  } finally {
+    fake.server.close()
+  }
+})
+
+test("dsh: idle settle waits for a quiet window; new activity cancels it", async () => {
+  const fake = await startFakeCognee()
+  try {
+    const ctx = fakeCtx()
+    apply(ctx, {
+      env: dshEnv(fake.port, { COGNEE_IDLE_SETTLE_MS: "250", COGNEE_IDLE_DEBOUNCE_MS: "1", COGNEE_IMPROVE_ON_IDLE: "0" }),
+    })
+    const session = { id: "s-settle" }
+    const qaCount = () => fake.entries.filter((item) => item.entry.type === "qa").length
+    await ctx.fire("session/event", session, user("long task question"))
+    await ctx.fire("session/event", session, assistant("long task answer"))
+    await ctx.fire("agent/status", { agent: { session }, status: "idle" })
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    assert.equal(qaCount(), 0, "not captured before the quiet window elapses")
+    await ctx.fire("agent/status", { agent: { session }, status: "running" })
+    await new Promise((resolve) => setTimeout(resolve, 300))
+    assert.equal(qaCount(), 0, "new activity cancels the pending settle")
+    await ctx.fire("agent/status", { agent: { session }, status: "idle" })
+    await new Promise((resolve) => setTimeout(resolve, 350))
+    assert.equal(qaCount(), 1, "captured after the quiet window elapses")
   } finally {
     fake.server.close()
   }
