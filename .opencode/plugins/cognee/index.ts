@@ -477,43 +477,63 @@ export class CogneeClient {
     })
   }
 
-  async remember(text: string, nodeSets: string[]): Promise<void> {
-    const buildForm = (datasetId: string) => {
+  async remember(text: string, nodeSets: string[], allowNoNodeSet = true): Promise<void> {
+    const buildForm = (datasetId: string, tags: string[]) => {
       const form = new FormData()
       form.append("raw_data", text)
       form.append("datasetId", datasetId)
-      for (const tag of nodeSets) form.append("node_set", tag)
+      for (const tag of tags) form.append("node_set", tag)
       form.append("self_improvement", "false")
       form.append("run_in_background", "true")
       return form
     }
     await this.withFreshDataset(async (datasetId) => {
-      await this.request(
-        "/api/v1/remember",
-        { method: "POST", body: buildForm(datasetId) },
-        REMEMBER_TIMEOUT_MS,
-        true,
-        () => buildForm(datasetId),
-      )
+      try {
+        await this.request(
+          "/api/v1/remember",
+          { method: "POST", body: buildForm(datasetId, nodeSets) },
+          REMEMBER_TIMEOUT_MS,
+          true,
+          () => buildForm(datasetId, nodeSets),
+        )
+      } catch (error) {
+        // 同 entry()：会话已 pin 了别的 node_set 时，省略 tag 写一次即可（官方允许）。
+        if (allowNoNodeSet && error instanceof CogneeError && error.status === 409) {
+          await this.remember(text, [], false)
+          return
+        }
+        throw error
+      }
     })
   }
 
   /** Store a typed session entry (qa/trace) against the identity's dataset. */
-  async entry(sessionId: string, entry: Entry): Promise<void> {
+  async entry(sessionId: string, entry: Entry, allowNoNodeSet = true): Promise<void> {
     await this.withFreshDataset(async (datasetId) => {
-      const res = await this.request(
-        "/api/v1/remember/entry",
-        {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({
-            dataset_id: datasetId,
-            session_id: sessionId,
-            entry,
-          }),
-        },
-        REMEMBER_TIMEOUT_MS,
-      )
+      let res: Response
+      try {
+        res = await this.request(
+          "/api/v1/remember/entry",
+          {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+              dataset_id: datasetId,
+              session_id: sessionId,
+              entry,
+            }),
+          },
+          REMEMBER_TIMEOUT_MS,
+        )
+      } catch (error) {
+        // 409 = 该会话已 pin 了另一个 node_set。官方允许后续写入「省略」node_set，
+        // 所以这里退化成不带 tag 的写入，而不是把整条记忆当永久失败丢掉。
+        if (allowNoNodeSet && error instanceof CogneeError && error.status === 409) {
+          await this.entry(sessionId, { ...entry, node_set: [] }, false)
+          return
+        }
+        throw error
+      }
       const data = (await res.json().catch(() => ({}))) as { status?: string; error?: string }
       if (data.error || data.status === "errored") throw new CogneeError("Cognee rejected the session entry", 422, "")
     })
@@ -737,8 +757,11 @@ const plugin: PluginNS.Plugin = {
     }
 
     const currentProject = () => cfg.project || ""
+    // node_set 是会话级「不可变分区键」：cognee 在会话首次带 tag 的写入时把它 pin 住，
+    // 之后必须重复或省略，不同集合直接 409（SessionNodeSetConflictError）。
+    // 因此这里不能放 `date:<today>` 这类会变的 tag —— 跨零点的长会话必然冲突。
     const nodeSets = () => {
-      const sets = ["episode", `date:${new Date().toISOString().slice(0, 10)}`]
+      const sets = ["episode"]
       if (currentProject()) sets.push(`project:${currentProject()}`)
       return sets
     }
