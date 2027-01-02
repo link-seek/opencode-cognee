@@ -45,6 +45,7 @@ function dshEnv(port) {
     COGNEE_STATE_DIR: mkdtempSync(join(tmpdir(), "cognee-nodeset-")),
     COGNEE_DEBUG: "0",
     COGNEE_MIN_TRANSCRIPT_CHARS: "0",
+    COGNEE_IDLE_SETTLE_MS: "1",
     COGNEE_CAPTURE_QA: "1",
     COGNEE_CAPTURE_TRACE: "0",
   }

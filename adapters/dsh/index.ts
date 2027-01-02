@@ -9,7 +9,9 @@
  *     `COGNEE_DSH_IDENTITY` / `COGNEE_DEFAULT_USER` (never from model text).
  *     A future multi-tenant DSH deployment maps session -> identity here.
  *   - recall: `agent/pre-step` waterfall -> retrieve -> `agent.inject()`
- *   - capture: `session/event` transcript buffer -> `turn/end` flush -> outbox
+ *   - capture: `session/event` transcript buffer -> quiescent flush -> outbox
+ *     (only when the agent is idle with no pending background jobs, debounced
+ *     and content-deduplicated like OpenCode's `experimental.idle` hook)
  *   - tools: `ctx.tools.register()` with the same four memory tools
  *
  * Cordis plugin shape: `name`, `inject`, `apply(ctx)`. Node 24 type-strips
@@ -69,6 +71,7 @@ const textOutput = {
 type DshAgent = {
   id?: string
   sessionId?: string
+  session?: DshSession
   inject?: (input: { content: ContentBlock[]; source: unknown }) => unknown
 }
 
@@ -81,6 +84,10 @@ type DshContext = {
 
 const RECALL_TIMEOUT_MS = 20_000
 const RETRY_INTERVAL_MS = 30_000
+/** Same backoff as the OpenCode adapter: a failed capture waits 5 minutes. */
+const CAPTURE_FAIL_BACKOFF_MS = 300_000
+/** A clean idle flush improves at most once per 5 minutes per session. */
+const IMPROVE_COOLDOWN_MS = 5 * 60_000
 
 const MEMORY_HEADER = "长期记忆"
 
@@ -279,6 +286,15 @@ export function apply(ctx: DshContext, options: AdapterOptions = {}) {
 
   type Buffered = { role: "user" | "assistant"; text: string; id: string }
   const transcripts = new Map<string, Buffered[]>()
+  // Quiescence bookkeeping, mirroring the OpenCode `experimental.idle` hook:
+  // capture only when the agent is idle and no background job is pending.
+  const agentStatus = new Map<string, "idle" | "running">()
+  const pendingJobs = new Map<string, Set<string>>()
+  const lastCapture = new Map<string, { hash: string; at: number }>()
+  const lastImprove = new Map<string, number>()
+  const captureFailAt = new Map<string, number>()
+  const captureInflight = new Set<string>()
+  const idleTimers = new Map<string, ReturnType<typeof setTimeout>>()
 
   const buffer = (nativeId: string) => {
     let list = transcripts.get(nativeId)
@@ -289,28 +305,118 @@ export function apply(ctx: DshContext, options: AdapterOptions = {}) {
     return list
   }
 
-  const flush = async (nativeId: string) => {
-    const messages = transcripts.get(nativeId)
-    transcripts.delete(nativeId)
-    if (!usable || !identity || !cfg.capture || !messages || messages.length === 0) return
-    const pairs = extractQAPairs(messages, cfg.maxTranscriptChars)
-    let queued = 0
-    for (const pair of pairs) {
-      if (pair.question.length + pair.answer.length < cfg.minTranscriptChars) continue
-      if (pair.question.startsWith(MEMORY_HEADER) || isCogneeSelfReference({ question: pair.question, answer: pair.answer })) continue
-      const id = hash(`${nativeId}:qa:${pair.id ?? pair.question}`)
-      if (
-        enqueue(identity, id, canonicalSession(nativeId), {
-          type: "qa",
-          question: captureText(pair.question),
-          answer: captureText(pair.answer),
-          context: qaMarker(id),
-          node_set: nodeSets(),
-        } satisfies Entry)
-      ) queued++
+  const jobsOf = (nativeId: string) => {
+    let set = pendingJobs.get(nativeId)
+    if (!set) {
+      set = new Set()
+      pendingJobs.set(nativeId, set)
     }
-    if (queued > 0) log(`queued ${queued} QA pair(s) for ${identity}`)
-    await pump(identity)
+    return set
+  }
+
+  const isQuiescent = (nativeId: string) =>
+    (agentStatus.get(nativeId) ?? "idle") === "idle" && (pendingJobs.get(nativeId)?.size ?? 0) === 0
+
+  const cancelSettle = (nativeId: string) => {
+    const timer = idleTimers.get(nativeId)
+    if (timer) {
+      clearTimeout(timer)
+      idleTimers.delete(nativeId)
+    }
+  }
+
+  /**
+   * Schedule a capture once the round has stayed quiet for `idleSettleMs`
+   * (Codex's "idle long enough" rule). New activity (a running agent or a new
+   * background job) cancels the pending timer; the transcript buffer keeps
+   * accumulating so the next quiet window captures the round as one memory.
+   */
+  const scheduleCapture = (nativeId: string) => {
+    if (!usable || !identity || !cfg.capture) return
+    if (!isQuiescent(nativeId)) {
+      cancelSettle(nativeId)
+      return
+    }
+    if (idleTimers.has(nativeId)) return
+    const timer = setTimeout(() => {
+      idleTimers.delete(nativeId)
+      void maybeCapture(nativeId)
+    }, cfg.idleSettleMs)
+    timer.unref?.()
+    idleTimers.set(nativeId, timer)
+  }
+
+  /**
+   * Capture one memory round when the agent is quiescent.
+   *
+   * Mirrors the OpenCode `experimental.idle` design: no capture while the
+   * agent runs or a background job is pending; `COGNEE_IDLE_DEBOUNCE_MS`
+   * rate-limits captures; identical pairs are not re-captured; and `improve`
+   * runs only after the outbox is clean, at most once per 5 minutes. A task
+   * round therefore yields one capture, not one per tool call or per turn.
+   */
+  const maybeCapture = async (nativeId: string) => {
+    if (!usable || !identity || !cfg.capture) return
+    if (!isQuiescent(nativeId)) return
+    const previous = lastCapture.get(nativeId)
+    if (previous && Date.now() - previous.at < cfg.idleDebounceMs) {
+      // Keep the buffered round for the next quiet window instead of
+      // stranding it until the next event.
+      scheduleCapture(nativeId)
+      return
+    }
+    const failAt = captureFailAt.get(nativeId) ?? 0
+    if (Date.now() - failAt < CAPTURE_FAIL_BACKOFF_MS) {
+      scheduleCapture(nativeId)
+      return
+    }
+    if (captureInflight.has(nativeId)) {
+      scheduleCapture(nativeId)
+      return
+    }
+    const messages = transcripts.get(nativeId) ?? []
+    transcripts.delete(nativeId)
+    if (messages.length === 0) return
+    captureInflight.add(nativeId)
+    try {
+      const pairs = extractQAPairs(messages, cfg.maxTranscriptChars)
+      if (!pairs.length) return
+      const newHash = hash(JSON.stringify(pairs))
+      if (previous?.hash === newHash) return
+      let queued = 0
+      for (const pair of pairs) {
+        if (pair.question.length + pair.answer.length < cfg.minTranscriptChars) continue
+        if (pair.question.startsWith(MEMORY_HEADER) || isCogneeSelfReference({ question: pair.question, answer: pair.answer })) continue
+        const id = hash(`${nativeId}:qa:${pair.id ?? pair.question}`)
+        if (
+          enqueue(identity, id, canonicalSession(nativeId), {
+            type: "qa",
+            question: captureText(pair.question),
+            answer: captureText(pair.answer),
+            context: qaMarker(id),
+            node_set: nodeSets(),
+          } satisfies Entry)
+        ) queued++
+      }
+      lastCapture.set(nativeId, { hash: newHash, at: Date.now() })
+      if (queued > 0) log(`queued ${queued} QA pair(s) for ${identity}`)
+      await pump(identity)
+      const status = outboxFor(identity).status()
+      if (cfg.improveOnIdle && status.pending === 0 && status.uncertain === 0) {
+        const last = lastImprove.get(nativeId) ?? 0
+        if (Date.now() - last > IMPROVE_COOLDOWN_MS) {
+          lastImprove.set(nativeId, Date.now())
+          await clientFor(identity).improve(canonicalSession(nativeId)).catch((error) => {
+            log(`improve failed: ${String(error)}`)
+          })
+        }
+      }
+    } catch (error) {
+      log(`capture failed: ${String(error)}`)
+      captureFailAt.set(nativeId, Date.now())
+    } finally {
+      captureInflight.delete(nativeId)
+    }
   }
 
   ctx.on("session/event", async (session: DshSession | undefined, event: DshSessionEvent, agent?: DshAgent) => {
@@ -320,6 +426,11 @@ export function apply(ctx: DshContext, options: AdapterOptions = {}) {
     if (event.type === "user/message") {
       const message = event.data as DshUserMessage
       if (isInjectedMemory(message)) return
+      // DSH injects context (system reminders, notices, retry markers) as
+      // user-role messages. Only a real user prompt is a memory question —
+      // otherwise the last injected reminder would replace the actual ask.
+      const kind = message.source?.kind
+      if (kind !== undefined && kind !== "user") return
       const text = messageText(message)
       if (text) buffer(nativeId).push({ role: "user", text, id: String(message.id ?? `u-${buffer(nativeId).length}`) })
       return
@@ -345,13 +456,36 @@ export function apply(ctx: DshContext, options: AdapterOptions = {}) {
       } satisfies Entry)
       return
     }
+    if (event.type === "job/registered") {
+      const data = event.data as { jobId?: unknown }
+      if (data?.jobId !== undefined) jobsOf(nativeId).add(String(data.jobId))
+      cancelSettle(nativeId)
+      return
+    }
+    if (event.type === "job/settled") {
+      const data = event.data as { jobId?: unknown }
+      if (data?.jobId !== undefined) jobsOf(nativeId).delete(String(data.jobId))
+      // A settled job may be the last thing keeping the round non-quiescent.
+      scheduleCapture(nativeId)
+      return
+    }
     if (event.type === "turn/end") {
-      await flush(nativeId)
-      if (cfg.improveOnIdle) {
-        void clientFor(identity).improve(canonicalSession(nativeId)).catch((error) => {
-          log(`improve failed: ${String(error)}`)
-        })
-      }
+      // Fallback trigger for hosts without `agent/status`; the quiescence
+      // checks make this a no-op while background jobs are still running.
+      scheduleCapture(nativeId)
+      return
+    }
+  })
+
+  ctx.on("agent/status", (payload: { agent?: DshAgent; status?: string }) => {
+    const nativeId = sessionIdOf(payload?.agent?.session, payload?.agent?.sessionId ?? "")
+    if (!nativeId) return
+    if (payload?.status === "idle") {
+      agentStatus.set(nativeId, "idle")
+      scheduleCapture(nativeId)
+    } else if (payload?.status === "running") {
+      agentStatus.set(nativeId, "running")
+      cancelSettle(nativeId)
     }
   })
 
@@ -510,6 +644,14 @@ export function apply(ctx: DshContext, options: AdapterOptions = {}) {
     clearInterval(retryTimer)
     transcripts.clear()
     recallCache.clear()
+    agentStatus.clear()
+    pendingJobs.clear()
+    lastCapture.clear()
+    lastImprove.clear()
+    captureFailAt.clear()
+    captureInflight.clear()
+    for (const timer of idleTimers.values()) clearTimeout(timer)
+    idleTimers.clear()
   }
   if (ctx.effect) ctx.effect(() => dispose)
   return dispose

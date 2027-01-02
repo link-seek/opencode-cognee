@@ -106,6 +106,7 @@ export interface Cfg {
   improveOnIdle: boolean
   project: string
   idleDebounceMs: number
+  idleSettleMs: number
   minTranscriptChars: number
   timeoutMs: number
   maxInjectChars: number
@@ -173,6 +174,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Cfg {
     improveOnIdle: envFlag(env.COGNEE_IMPROVE_ON_IDLE, true),
     project: env.COGNEE_PROJECT ?? env.COGNEE_PROJECT_NODE_SET ?? "",
     idleDebounceMs: envInt(env.COGNEE_IDLE_DEBOUNCE_MS, 120_000),
+    idleSettleMs: envInt(env.COGNEE_IDLE_SETTLE_MS, 300_000),
     minTranscriptChars: envInt(env.COGNEE_MIN_TRANSCRIPT_CHARS, 20),
     timeoutMs: envInt(env.COGNEE_TIMEOUT_MS, 15_000),
     maxInjectChars: envInt(env.COGNEE_MAX_INJECT_CHARS, 4_000),
